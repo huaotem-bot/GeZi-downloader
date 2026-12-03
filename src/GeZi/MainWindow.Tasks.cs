@@ -409,6 +409,28 @@ namespace GeZi
             // 不拦的话刚设好的 Paused 会被下一帧覆盖 → 图标先变三角又变回竖杠。
             // 进度数据本身照常更新（这样能看到速度渐降到 0，文案随之从「暂停中…」变「已暂停」）。
             bool keepPaused = item.PauseRequested && u.State == JobState.Downloading;
+
+            // 🚨🚨 2026-12-03 修「明明有连接在下载，这一行却一直显示『已暂停 · 0 B · 0.0%』，
+            //    重启软件才正常」：
+            //
+            //    PauseRequested 是**界面自己的意图标志**，只在「暂停/恢复」按钮里成对维护。
+            //    可任务被**别的路径**拉起来时它不会被清 —— 典型是：
+            //      · 调度器自动重试（失败后 3 秒重来）
+            //      · 续传批次重新入队
+            //      · 用户先暂停、随后从托盘/全局按钮恢复，而该行当时不在 Paused 态
+            //    这时标志还是 true，下面 keepPaused 就把**每一帧进度**都丢掉：
+            //    状态永远停在「已暂停」，Done/Total 永远是 0（所以显示 0 B、0.0%），
+            //    一直等到 Completed 那一帧才因为不走 keepPaused 分支跳到 100% ——
+            //    而 Total 从没学到过，于是完成行显示成「完成 · 0 B」。
+            //
+            //    判据不能只看界面标志，要看**引擎真实状态**：DownloadJob.Pause 是
+            //    PauseToken（闸门式），引擎没在暂停就说明这个标志是脏的，立刻清掉。
+            if (keepPaused && item.Job != null && !item.Job.Pause.IsPaused)
+            {
+                item.PauseRequested = false;
+                keepPaused = false;
+            }
+
             if (!keepPaused)
             {
                 item.State = u.State;

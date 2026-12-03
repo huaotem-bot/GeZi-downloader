@@ -193,6 +193,9 @@ namespace GeZi.DownloadEngine
                 // 保证**第一个进度事件就立即上报** —— 小文件几十毫秒就下完，
                 // 如果第一次也要等满 2 秒，快照数永远是 0，车道永远空着。
                 long lastDiagMs = long.MinValue / 2;
+                // 🚨 2026-12-03：UI 进度上报节流（见下方调用点注释）。
+                long lastUiMs = long.MinValue / 2;
+                string lastUiPhase = null;
                 service.DownloadProgressChanged += (sender, e) =>
                 {
                     if (e == null)
@@ -201,23 +204,45 @@ namespace GeZi.DownloadEngine
                     }
                     if (progress != null)
                     {
-                        try
+                        // 🚨🚨 2026-12-03：**UI 进度上报节流**（修「界面卡死、点不动」）。
+                        //
+                        // 引擎每读到 64KB 就 fire 一次 DownloadProgressChanged，4 个任务满速时
+                        // 每秒数百次；每次 progress.Report 都用 **DispatcherPriority.Normal**
+                        // 投递到 UI 线程，而界面的「汇总日志」计时器用的是
+                        // **DispatcherPriority.Background（最低）** ⇒ Normal 队列一满，
+                        // Background 计时器永远排不上队：「下载中：…」不再打印、窗口点不动，
+                        // 但下载线程完全正常（实测界面停摆期间仍有 5.7 MB/s）。
+                        //
+                        // 压到 5 帧/秒足够顺滑，Normal 队列压力降一到两个数量级。
+                        // ⚠️ 两个例外必须立即上报，否则会把「99.9% 显示」那个老问题带回来：
+                        //   ① 阶段变化（收尾/校验，Phase 变了）；
+                        //   ② 最后一帧（Done ≥ Total）。
+                        long nowUiMs = diagClock.ElapsedMilliseconds;
+                        bool phaseChanged = !string.Equals(e.Phase, lastUiPhase, StringComparison.Ordinal);
+                        bool isFinal = e.TotalBytesToReceive > 0
+                                       && e.ReceivedBytesSize >= e.TotalBytesToReceive;
+                        if (phaseChanged || isFinal || nowUiMs - lastUiMs >= UiProgressIntervalMs)
                         {
-                            progress.Report(new DownloadProgress
+                            lastUiMs = nowUiMs;
+                            lastUiPhase = e.Phase;
+                            try
                             {
-                                Done = e.ReceivedBytesSize,
-                                Total = e.TotalBytesToReceive,
-                                Speed = e.BytesPerSecondSpeed,
-                                // 🚨 2026-11-07：界面显示用 5 秒平滑值，调度仍用 Speed。
-                                DisplaySpeed = e.DisplaySpeed > 0 ? e.DisplaySpeed : e.BytesPerSecondSpeed,
-                                // 收尾/校验阶段没有网络流量，速度必然是 0；
-                                // 带上 Phase 让界面显示「正在校验文件完整性…」而不是卡在「下载中」。
-                                Phase = e.Phase,
-                            });
-                        }
-                        catch
-                        {
-                            // 进度回调抛异常不能影响下载本身。
+                                progress.Report(new DownloadProgress
+                                {
+                                    Done = e.ReceivedBytesSize,
+                                    Total = e.TotalBytesToReceive,
+                                    Speed = e.BytesPerSecondSpeed,
+                                    // 🚨 2026-11-07：界面显示用 5 秒平滑值，调度仍用 Speed。
+                                    DisplaySpeed = e.DisplaySpeed > 0 ? e.DisplaySpeed : e.BytesPerSecondSpeed,
+                                    // 收尾/校验阶段没有网络流量，速度必然是 0；
+                                    // 带上 Phase 让界面显示「正在校验文件完整性…」而不是卡在「下载中」。
+                                    Phase = e.Phase,
+                                });
+                            }
+                            catch
+                            {
+                                // 进度回调抛异常不能影响下载本身。
+                            }
                         }
                     }
                     if (diagnostics != null)
@@ -850,6 +875,12 @@ namespace GeZi.DownloadEngine
                 default: return "非签名类错误";
             }
         }
+
+        /// <summary>
+        /// 向界面上报进度的最小间隔（毫秒）。5 帧/秒足够顺滑，
+        /// 同时把 WPF 调度队列（Normal 优先级）的压力压到原来的 1/10~1/20。
+        /// </summary>
+        private const int UiProgressIntervalMs = 200;
 
         /// <summary>重新取链次数的默认值（小文件）。</summary>
         private const int MaxLinkRefreshes = 5;
