@@ -115,6 +115,20 @@ internal class ChunkDownloader
         {
             throw;
         }
+        // 🚨🚨 2026-11-28 修「直链过期卡 99%」（路径 A）：
+        //   签名/授权类错误（401/403/410/412）在分片层重试毫无意义 —— 同一条过期链
+        //   重试一万次还是 403；而且重试 30 轮后被熔断包成 ChunkStalledException，
+        //   原始状态码丢失，任务层的 ClassifyLinkError 判不出「该重新取链」，
+        //   直链自愈机制被完全绕过（表现：99.x% 磨十几分钟然后报一个看不懂的失败）。
+        //   这里识别出来直接上抛，任务层拿到带状态码的原始异常后会
+        //   「重新取链 → 从 .geziresume 断点接续」，几秒就能恢复。
+        //   必须放在 momentum catch 之前：WebException 会被 IsMomentumError 无条件吞掉。
+        catch (WebException wex) when (IsLinkExpiredError(wex))
+        {
+            _logger?.LogWarning(
+                $"分片 {Chunk.Id} 收到签名/授权类错误（{wex.Message}），上抛任务层重新取链");
+            throw;
+        }
         catch (TaskCanceledException error) // when stream reader timeout occurred 
         {
             // 取消和「读超时」抛的是同一种异常，必须分开：
@@ -122,6 +136,12 @@ internal class ChunkDownloader
             // （还要吃 150ms~5s 的指数退避 + 重新握手），表现就是「点了取消还在跑」。
             if (cancelToken.IsCancellationRequested) throw;
             _logger?.LogError(error, $"分片 {Chunk.Id} 读取超时，准备重试");
+            // 🚨🚨 2026-11-28 修「死连接无限超时循环卡 99%」（路径 B）：
+            //   一条「接得上但一个字节都不发」的连接，每轮 15 秒读超时走这个分支，
+            //   以前这里不计熔断 —— MarkNoProgress 只在下面的 momentum 分支里调，
+            //   而速度看门狗的评估又只在 readSize > 0 时才执行，死连接两头都管不到，
+            //   于是无限「超时 → 退避 → 重连 → 再超时」，界面永远钉在 99.x%。
+            ThrowIfStalled(error);
             return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
         catch (ObjectDisposedException error) // when stream reader cancel/timeout occurred 
@@ -129,6 +149,8 @@ internal class ChunkDownloader
             // 同上：取消时 cancelToken 注册的 stream.Close 也会抛这个。
             if (cancelToken.IsCancellationRequested) throw;
             _logger?.LogError(error, $"分片 {Chunk.Id} 连接被关闭，准备重试");
+            // 2026-11-28：与读超时同理，计入熔断（见上面的注释）。
+            ThrowIfStalled(error);
             return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
         catch (Exception error) when (Chunk.CanTryAgainOnFailover() && error.IsMomentumError())
@@ -144,20 +166,10 @@ internal class ChunkDownloader
             // ⚠️ 熔断 ≠ 判失败：抛 ChunkStalledException 只是让本轮下载收手，
             //    上层会照常 SaveResumeSnapshotAsync + 把任务标成「失败（可继续）」，
             //    用户点重试/重启软件就能从断点接着下，一个字节都不会白下。
-            int stallRounds = _configuration.StalledChunkRounds;
-            if (stallRounds > 0)
-            {
-                int rounds = Chunk.MarkNoProgress();
-                if (rounds >= stallRounds)
-                {
-                    _logger?.LogWarning(
-                        $"分片 {Chunk.Id} 连续 {rounds} 轮没有任何进展"
-                        + $"（已下 {Chunk.Position}/{Chunk.Length}），本轮收手；"
-                        + "续传点已保留，重试可从断点继续，不会重下。");
-                    throw new ChunkStalledException(
-                        $"分片连续 {rounds} 轮没有进展（已下 {Chunk.Position}/{Chunk.Length} 字节）。");
-                }
-            }
+            //
+            // 2026-11-28：熔断判定抽到 ThrowIfStalled，超时/断连分支共用同一套；
+            // 并把原始异常作为 InnerException 带上，任务层据此还原真实失败原因（如 403）。
+            ThrowIfStalled(error);
 
             return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
@@ -211,6 +223,66 @@ internal class ChunkDownloader
         return await Download(request, pause, cancelToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 熔断判定（2026-11-28 抽出共用）：连续若干轮一个字节都没下动就抛
+    /// <see cref="ChunkStalledException"/> 让本轮收手（不判失败、不清续传）。
+    /// <para>
+    /// 读超时 / 连接被关闭 / 普通网络错误三条重试路径都必须经过这里 ——
+    /// 以前只有 momentum 分支计熔断，纯超时循环（死连接）永远数不到，无限卡 99%。
+    /// </para>
+    /// <para>
+    /// ⚠️ 本方法只在「本轮要重试」时调用；真正读到字节时 <c>Chunk.TouchProgress()</c>
+    ///    已把计数清零，所以正常慢连接绝不会误触发（30 轮阈值 ≈ 连续十几分钟零进展）。
+    /// </para>
+    /// </summary>
+    /// <param name="lastError">本轮失败的原始异常，作为 InnerException 带上，
+    /// 任务层据此还原真实原因（例如 403 直链过期 → 重新取链）。</param>
+    private void ThrowIfStalled(Exception lastError)
+    {
+        int stallRounds = _configuration.StalledChunkRounds;
+        if (stallRounds <= 0)
+        {
+            return;
+        }
+
+        int rounds = Chunk.MarkNoProgress();
+        if (rounds >= stallRounds)
+        {
+            _logger?.LogWarning(
+                $"分片 {Chunk.Id} 连续 {rounds} 轮没有任何进展"
+                + $"（已下 {Chunk.Position}/{Chunk.Length}），本轮收手；"
+                + "续传点已保留，重试可从断点继续，不会重下。");
+            throw new ChunkStalledException(
+                $"分片连续 {rounds} 轮没有进展（已下 {Chunk.Position}/{Chunk.Length} 字节）。",
+                lastError);
+        }
+    }
+
+    /// <summary>
+    /// 这个 <see cref="WebException"/> 是不是「签名/授权过期」（401/403/410/412）。
+    /// <para>与 <c>FusionDownloader.ClassifyLinkError</c> 的判据保持一致：
+    /// 优先看 Response 状态码，拿不到再解析消息里的 <c>HTTP 4xx</c>。
+    /// 404（文件没了）不在此列 —— 重新取链也救不回来。</para>
+    /// </summary>
+    private static bool IsLinkExpiredError(WebException wex)
+    {
+        int code = 0;
+        if (wex.Response is HttpWebResponse resp)
+        {
+            code = (int)resp.StatusCode;
+        }
+        if (code == 0)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(
+                wex.Message ?? "", @"HTTP\s+(\d{3})");
+            if (m.Success)
+            {
+                int.TryParse(m.Groups[1].Value, out code);
+            }
+        }
+        return code == 401 || code == 403 || code == 410 || code == 412;
+    }
+
     private async Task DownloadChunk(Request downloadRequest, PauseToken pauseToken, CancellationToken cancelToken)
     {
         cancelToken.ThrowIfCancellationRequested();
@@ -220,7 +292,21 @@ internal class ChunkDownloader
             // 取流走 IChunkTransport：默认 SChannel（HttpWebRequest），
             // UC 换成 OpenSSL —— 它的 CDN 会按 TLS ClientHello 指纹拒绝 SChannel。
             ChunkRequest chunkRequest = BuildChunkRequest(downloadRequest);
-            using (ChunkResponse response = await _transport.OpenAsync(chunkRequest, cancelToken).ConfigureAwait(false))
+            // 🚨🚨 2026-11-28 第三轮：OpenAsync 外部看门狗。
+            //   实测（ClrMD 堆快照）：夸克风控把整条 TCP 连接静默拉黑后
+            //   （连接 ESTABLISHED、响应永远不来），95+4 条 worker 全部停泊在
+            //   OpenAsync 里 37 分钟 —— HttpWebRequest.Timeout 在这种挂起形态下
+            //   不会触发（SChannel 握手挂起 / ServicePoint 内部队列是已知盲区），
+            //   于是既无字节也无日志，任务永远「在跑但零进展」。
+            //   这里再套一层比传输层超时略长的看门狗：正常时传输层自己的
+            //   超时先动手（本层完全不介入）；传输层超时失效时由这里 Abort，
+            //   强制走正常重试路径（有日志、计熔断），重试换全新 TCP 连接，
+            //   正好绕过被拉黑的旧连接 —— 与「暂停再恢复就好」同效，但自动。
+            int openWatchdogMs = Math.Max(chunkRequest.TimeoutMs, 30000) + 15000;
+            using (var openWatchdog = CancellationTokenSource.CreateLinkedTokenSource(cancelToken))
+            {
+                openWatchdog.CancelAfter(openWatchdogMs);
+                using (ChunkResponse response = await _transport.OpenAsync(chunkRequest, openWatchdog.Token).ConfigureAwait(false))
             {
                 if (response.StatusCode == 200 || response.StatusCode == 206 ||
                     response.StatusCode == 201 || response.StatusCode == 202 ||
@@ -274,7 +360,12 @@ internal class ChunkDownloader
                 }
                 else
                 {
-                    throw new WebException($"Download response status of the chunk {Chunk.Id} was {response.StatusCode}");
+                    // 🚨 2026-11-28：消息里带上 "HTTP {code}" 字样 —— 任务层的
+                    //    FusionDownloader.ClassifyLinkError 在拿不到 Response 对象时
+                    //    靠 `HTTP\s+(\d{3})` 从消息里解析状态码；原来只写 "was 403"
+                    //    会被判成「非签名类错误」，直链自愈永不触发。
+                    throw new WebException($"Download response status of the chunk {Chunk.Id} was HTTP {response.StatusCode}");
+                }
                 }
             }
         }
@@ -385,8 +476,9 @@ internal class ChunkDownloader
                 //   慢检测窗口默认 10 秒才评估一次，而外部标志可能随时被置位。
                 //   每轮检查的开销只是一次 Interlocked.Exchange，可忽略。
                 //
-                // ⚠️ 上限同样受 MaxSpeedReconnects 约束：达到上限就不再响应外部请求，
-                //   否则一条被 CDN 稳定限速的连接会无限重连，把带宽全花在握手。
+                // ⚠️ 额度语义（2026-11-28 改）：上限内正常消耗；超额后进入 60 秒冷却的
+                //   限速阀模式（见 Chunk.TryTakeReconnectBudget）。原来的「终身制上限」
+                //   会让主下载期烧光额度的慢连接在尾部永久卡死（看门狗永久静默）。
                 // ⚠️ 先把标志「取出来」再判断额度：
                 //   TakeExternalReconnectRequest() 是**读并清除**语义，
                 //   如果写成 `Take() && 额度够`，额度不足时标志已被清掉，
@@ -394,9 +486,10 @@ internal class ChunkDownloader
                 //   取出来再判，额度不足时也不残留脏标志。
                 if (Chunk.TakeExternalReconnectRequest())
                 {
-                    if (Chunk.SpeedReconnectCount < _configuration.MaxSpeedReconnects)
+                    if (Chunk.TryTakeReconnectBudget(
+                            _configuration.MaxSpeedReconnects,
+                            DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond, 60_000))
                     {
-                        Chunk.SpeedReconnectCount++;
                         _logger?.LogWarning(
                             $"分片 {Chunk.Id} 被判定为掉队连接，主动换连接（第 {Chunk.SpeedReconnectCount}/"
                             + $"{_configuration.MaxSpeedReconnects} 次），已下 {Chunk.Position}/{Chunk.Length}");
@@ -405,7 +498,7 @@ internal class ChunkDownloader
                             $"chunk {Chunk.Id} preempted by external watchdog (peer-relative slow)",
                             0);
                     }
-                    // 额度用尽：忽略这次请求，让这条连接继续慢慢啃。
+                    // 冷却中：忽略这次请求，让这条连接继续慢慢啃。
                     // 剩余区间会由 PreemptRound 的**切片**分支摊给别的 worker。
                 }
                 byte[] buffer = new byte[_configuration.BufferBlockSize];
@@ -498,10 +591,14 @@ internal class ChunkDownloader
                                     ? GeZi.Core.Support.SlowWatchdog.EndgameReconnectCostMs
                                     : GeZi.Core.Support.SlowWatchdog.ReconnectCostMs);
                             if (bps < lowestSpeed && worthReconnect &&
-                                Chunk.SpeedReconnectCount < _configuration.MaxSpeedReconnects &&
-                                SpeedReconnectGovernor.TryAcquire())
+                                SpeedReconnectGovernor.TryAcquire() &&
+                                // 2026-11-28：终身制上限改为 60 秒冷却的限速阀
+                                // （见 Chunk.TryTakeReconnectBudget）。
+                                // ⚠️ 放在 TryAcquire 之后：冷却未到时别消耗全局闸门名额。
+                                Chunk.TryTakeReconnectBudget(
+                                    _configuration.MaxSpeedReconnects,
+                                    DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond, 60_000))
                             {
-                                Chunk.SpeedReconnectCount++;
                                 _logger?.LogWarning(
                                     $"分片 {Chunk.Id} 速度 {bps:F0} B/s 低于下限 {lowestSpeed} B/s，" +
                                     $"主动断开重连（第 {Chunk.SpeedReconnectCount}/{_configuration.MaxSpeedReconnects} 次），" +

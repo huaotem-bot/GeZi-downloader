@@ -117,6 +117,7 @@ namespace GeZi.SelfTest
         Run("resume_gaps", TestResumeGaps);
         Run("resume_source_key", TestResumeSourceKey);
         Run("chunk_external_reconnect", TestChunkExternalReconnect);
+        Run("chunk_reconnect_budget", TestChunkReconnectBudget);
         Run("adaptive_slow_threshold", TestAdaptiveSlowThreshold);
     Run("overall_slow_gate", TestOverallSlowGate);
     Run("slow_start_gate", TestSlowStartGate);
@@ -2076,6 +2077,41 @@ namespace GeZi.SelfTest
                 "连续置位后第一次应取到");
             Check("chunk.ext_double_second", !c.TakeExternalReconnectRequest(),
                 "标志是布尔语义，连续置位不应留下第二次请求");
+        }
+
+        /// <summary>
+        /// 慢重连额度的「冷却恢复」语义（对应 <see cref="Chunk.TryTakeReconnectBudget"/>）。
+        /// 修「尾部永久卡死」：额度从终身制改为超限后冷却放行一次。
+        /// 用例移植自 #37 的 duangdangding 补丁。
+        /// </summary>
+        private static void TestChunkReconnectBudget()
+        {
+            const int MAX = 3;
+            const long COOLDOWN = 60_000;
+            const long T0 = 1_000_000;
+
+            var c = new Chunk(0, 1024 * 1024 - 1);
+
+            // ① 上限内正常消耗：3 次都放行，计数递增
+            Check("chunk.budget_first", c.TryTakeReconnectBudget(MAX, T0, COOLDOWN), "第 1 次应放行");
+            Check("chunk.budget_second", c.TryTakeReconnectBudget(MAX, T0 + 1000, COOLDOWN), "第 2 次应放行");
+            Check("chunk.budget_third", c.TryTakeReconnectBudget(MAX, T0 + 2000, COOLDOWN), "第 3 次应放行");
+            Check("chunk.budget_count", c.SpeedReconnectCount == 3,
+                "3 次后计数应为 3，实际=" + c.SpeedReconnectCount);
+
+            // ② 超额且冷却未满：拒绝（防重连风暴的语义保留）
+            Check("chunk.budget_cooldown_block", !c.TryTakeReconnectBudget(MAX, T0 + 3000, COOLDOWN),
+                "冷却未满应拒绝");
+
+            // ③ 冷却期满：放行一次，且计数重置为 1
+            Check("chunk.budget_cooldown_pass", c.TryTakeReconnectBudget(MAX, T0 + 2000 + COOLDOWN, COOLDOWN),
+                "冷却期满应放行");
+            Check("chunk.budget_reset", c.SpeedReconnectCount == 1,
+                "放行后计数应重置为 1，实际=" + c.SpeedReconnectCount);
+
+            // ④ 重置后回到正常额度语义
+            Check("chunk.budget_after_reset", c.TryTakeReconnectBudget(MAX, T0 + 2000 + COOLDOWN + 1, COOLDOWN),
+                "重置后应立即恢复一次正常额度");
         }
 
 
