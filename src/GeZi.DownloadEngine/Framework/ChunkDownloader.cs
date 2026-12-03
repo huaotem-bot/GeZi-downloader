@@ -440,7 +440,12 @@ internal class ChunkDownloader
                         TotalBytesToReceive = Chunk.Length,
                         ReceivedBytesSize = Chunk.Position,
                         ProgressedByteSize = readSize,
-                        ReceivedBytes = buffer.Take(readSize).ToArray()
+                        // 🚨🚨 2026-12-03：这里原来每读 64KB 就复制一个 64KB 数组
+                        //    （ReceivedBytes = buffer.Take(readSize).ToArray()）。
+                        //    全项目**没有任何地方读这个字段**（界面用 ReceivedBytesSize），
+                        //    它是 bezzad 留给「下载到内存流」的遗留字段，本项目永远写文件。
+                        //    代价：实测进程内存 926MB → 1825MB，GC 持续高压。
+                        ReceivedBytes = null
                     });
 
                     if (speedWatchEnabled)
