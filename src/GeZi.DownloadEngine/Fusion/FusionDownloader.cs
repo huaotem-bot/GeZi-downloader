@@ -136,6 +136,20 @@ namespace GeZi.DownloadEngine
             bool maxRefreshesSized = false;
             int refreshes = 0;
             int quickFailStreak = 0;
+            // 🚨 2026-12-03（修「99.9% 卡住、必须重启软件才下完」）：
+            //    本轮尝试被**任务级假死看门狗**判定为「一个字节都没动」而中止的次数。
+            //    这不是用户取消、也不是直链失效，而是「连接池整体哑了」——
+            //    和用户手动重启软件得到的效果完全一样：换一套全新连接 + 从 .geziresume 续传。
+            int stallRestarts = 0;
+
+            // 补丁自检标记：整个进程只打一次，日志里能直接确认「这套引擎带假死看门狗」。
+            if (log != null && Interlocked.Exchange(ref _stallWatchdogAnnounced, 1) == 0)
+            {
+                log(string.Format(
+                    "已启用假死看门狗：{0} 秒无字节进展自动重建连接（收尾 {1} 秒，最多 {2} 次）；"
+                    + "收尾剩余 ≤4MB 按 8KB 微尾片并行。",
+                    StallDetectSeconds, StallDetectSecondsTail, MaxStallRestarts));
+            }
             string currentUrl = job.Url;
             long expectedTotal = 0;
             Exception finalFailure = null;
@@ -274,6 +288,12 @@ namespace GeZi.DownloadEngine
             Task pauseWatch = WatchPauseAsync(service, pause, pauseWatchCts.Token);
 
                 var package = new DownloadPackage { FileName = job.Dest };
+                // 🚨 2026-12-03：任务级假死看门狗（见 WatchStallAsync 的注释）。
+                //    stalledNow = 本轮是被看门狗掐掉的，不是用户取消、也不是直链失效。
+                bool stalledNow = false;
+                var stallCts = new CancellationTokenSource();
+                Task stallWatch = WatchStallAsync(
+                    service, package, pause, log, stallCts.Token, () => stalledNow = true);
                 try
                 {
                     await service.DownloadFileTaskAsync(package, currentUrl, cancel).ConfigureAwait(false);
@@ -308,6 +328,10 @@ namespace GeZi.DownloadEngine
                         // 监控任务被取消是正常路径
                     }
                     cancelReg.Dispose();
+                    // 先停看门狗再 Dispose 服务：否则看门狗可能在服务已释放后调 CancelAsync。
+                    try { stallCts.Cancel(); } catch { }
+                    try { await stallWatch.ConfigureAwait(false); } catch { }
+                    stallCts.Dispose();
                     try
                     {
                         service.Dispose();
@@ -317,6 +341,46 @@ namespace GeZi.DownloadEngine
                         // ignore
                     }
                     pauseWatchCts.Dispose();
+                }
+
+                // 🚨🚨 2026-12-03（本文件最重要的一处修复）：看门狗掐的 ≠ 用户取消。
+                //
+                // 症状（用户实测）：大文件下到 99.9% 后速度归零、进度不动，
+                //   界面上还挂着几十条「连接中」的连接；关掉软件再打开、点继续，
+                //   几十秒内就 100% 了 —— 因为重启会重建整套连接池 + 从 .geziresume 续传。
+                //
+                // 根因：收尾阶段只剩十几片 64KB 的尾片，全部落在同几个 CDN 节点上；
+                //   服务端按 IP 限速 + 慢连接看门狗每 10 秒掐一次重建，
+                //   于是「连上→没数据→被掐→再连」死循环，一个字节都推进不了，
+                //   而任务层没有任何「整体零进展」的兜底，就永久停在 99.9%。
+                //
+                // 修法：把用户手动做的事自动化 —— 判定假死 → 丢掉这套连接 →
+                //   新建 DownloadService（会自动 LoadResumeAsync 接续）→ 再来一轮。
+                //   有上限（MaxStallRestarts），到顶才报「可续传的失败」，绝不无限重来。
+                if (stalledNow || failure is ChunkStalledException)
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        wasCancelled = true;
+                        break;
+                    }
+
+                    stallRestarts++;
+                    if (stallRestarts > MaxStallRestarts)
+                    {
+                        finalFailure = new ChunkStalledException(
+                            "尾部长时间没有任何字节进展，已自动重建连接 "
+                            + MaxStallRestarts + " 次仍未恢复。");
+                        break;
+                    }
+
+                    if (log != null)
+                    {
+                        log(string.Format(
+                            "本次连接已判定假死，正在从断点重建连接（第 {0}/{1} 次自动重连）…",
+                            stallRestarts, MaxStallRestarts));
+                    }
+                    continue;
                 }
 
                 if (cancel.IsCancellationRequested || cancelled)
@@ -801,41 +865,49 @@ namespace GeZi.DownloadEngine
                 return LinkRefreshReason.None;
             }
 
-            // 「200 + 错误页」是我们自己造出来的伪异常，没有状态码可看，直接认它。
-            if (ex is LinkLengthMismatchException)
+            // 🚨🚨 2026-11-28 修「直链过期卡 99%」：必须沿**异常链**逐层找状态码，
+            //    不能只看最外层。分片熔断抛 ChunkStalledException 时把原始错误
+            //    （如 403 WebException）放在 InnerException 里，只看外层会判成
+            //    「非签名类错误」→ 永不重新取链 → 同一条过期链反复失败。
+            for (Exception cur = ex; cur != null; cur = cur.InnerException)
             {
-                return LinkRefreshReason.LengthMismatch;
-            }
-
-            int code = 0;
-            var we = ex as System.Net.WebException;
-            if (we != null && we.Response != null)
-            {
-                var resp = we.Response as System.Net.HttpWebResponse;
-                if (resp != null)
+                // 「200 + 错误页」是我们自己造出来的伪异常，没有状态码可看，直接认它。
+                if (cur is LinkLengthMismatchException)
                 {
-                    code = (int)resp.StatusCode;
+                    return LinkRefreshReason.LengthMismatch;
+                }
+
+                int code = 0;
+                var we = cur as System.Net.WebException;
+                if (we != null && we.Response != null)
+                {
+                    var resp = we.Response as System.Net.HttpWebResponse;
+                    if (resp != null)
+                    {
+                        code = (int)resp.StatusCode;
+                    }
+                }
+
+                if (code == 0)
+                {
+                    // 框架内部有时把状态码拼进消息（例如「HTTP 403 ...」），退回解析。
+                    var m = Regex.Match(cur.Message ?? "", @"HTTP\s+(\d{3})");
+                    if (m.Success)
+                    {
+                        int.TryParse(m.Groups[1].Value, out code);
+                    }
+                }
+
+                switch (code)
+                {
+                    case 401: return LinkRefreshReason.Unauthorized;
+                    case 403: return LinkRefreshReason.Forbidden;
+                    case 410: return LinkRefreshReason.Gone;
+                    case 412: return LinkRefreshReason.PreconditionFailed;
                 }
             }
 
-            if (code == 0)
-            {
-                // 框架内部有时把状态码拼进消息（例如「HTTP 403 ...」），退回解析。
-                var m = Regex.Match(ex.Message ?? "", @"HTTP\s+(\d{3})");
-                if (m.Success)
-                {
-                    int.TryParse(m.Groups[1].Value, out code);
-                }
-            }
-
-            switch (code)
-            {
-                case 401: return LinkRefreshReason.Unauthorized;
-                case 403: return LinkRefreshReason.Forbidden;
-                case 410: return LinkRefreshReason.Gone;
-                case 412: return LinkRefreshReason.PreconditionFailed;
-                default: return LinkRefreshReason.None;
-            }
+            return LinkRefreshReason.None;
         }
 
         private static string DescribeRefreshReason(LinkRefreshReason reason)
@@ -881,6 +953,172 @@ namespace GeZi.DownloadEngine
 
         /// <summary>低于这个时长就失败 = 「快速失败」，不算 TTL 到期。</summary>
         private const double QuickFailWindowSeconds = 30.0;
+
+        // ================= 任务级假死看门狗（2026-12-03） =================
+
+        /// <summary>
+        /// 「整套连接一个字节都没推进」多久就判定假死（秒）。
+        /// <para>
+        /// 为什么是 90 秒：正常下载时进度事件每秒几十次，卡 90 秒必然不是「慢」而是「死」。
+        /// 收尾阶段（≥99%）降到 <see cref="StallDetectSecondsTail"/>，因为那时只剩几 MB，
+        /// 30 秒零进展就说明那十几条尾片连接已经全哑了。
+        /// </para>
+        /// </summary>
+        private const int StallDetectSeconds = 90;
+
+        /// <summary>收尾阶段（进度 ≥ <see cref="StallTailPercent"/>）的假死判定阈值（秒）。</summary>
+        private const int StallDetectSecondsTail = 30;
+
+        /// <summary>进度超过这个百分比就算「收尾阶段」。</summary>
+        private const double StallTailPercent = 99.0;
+
+        /// <summary>
+        /// 假死后自动「重建连接池 + 从续传点接续」的最大次数。
+        /// <para>
+        /// 等价于用户手动「关掉软件再打开、点继续」——每次都能把 99.9% 的尾巴冲完，
+        /// 但绝不允许无限重来：到顶就返回一个**可续传的失败**，让用户点重试。
+        /// </para>
+        /// </summary>
+        private const int MaxStallRestarts = 6;
+
+        /// <summary>看门狗启用公告只打一次（进程级）。</summary>
+        private static int _stallWatchdogAnnounced;
+
+
+        /// <summary>
+        /// 任务级假死看门狗：盯着「已下载字节数」，长时间一个字节都不涨就掐掉本轮。
+        ///
+        /// <para>
+        /// 为什么要它（用户实测 issue：大文件卡 99.9%，重启软件才下完）：
+        /// 收尾阶段只剩十几片 64KB 尾片，全部挤在同几个 CDN 节点上；服务端按 IP 限速，
+        /// 慢连接看门狗每 10 秒掐一次重建，于是「连上→没数据→被掐→再连」死循环。
+        /// 分片级熔断（<c>StalledChunkRounds</c>）只覆盖「抛异常」的那条路径，
+        /// 读超时/慢重连这两条路径都不计数，所以整体可以永久零进展。
+        /// </para>
+        ///
+        /// <para>
+        /// 判据刻意用 <see cref="DownloadPackage.ReceivedBytesSize"/>（各分片 Position 之和）
+        /// 而不是速度：速度会被「连接建立中」的假象拉高，字节数不会。
+        /// </para>
+        ///
+        /// <para>
+        /// 三种情况必须跳过，否则会误杀正常流程：
+        /// ① 还没拿到总长（探测/建分片阶段，此时字节数恒为 0）；
+        /// ② 用户暂停中（本来就不该有流量）；
+        /// ③ 收尾/校验阶段（<c>Package.Phase != null</c>）或字节已全部收齐
+        ///    （只剩落盘，没有网络流量）。
+        /// </para>
+        /// <para>
+        /// 🚨 2026-12-03 二次修正：v1 用 <c>Package.IsSaving</c> 当「正在收尾」的判据，
+        /// 而它在 <c>OnDownloadStarted</c> 就被置 true、整个下载期间一直为 true
+        /// ⇒ 看门狗一次都没跑过（现场 204KB 卡 2 分钟、日志里一条都没有）。
+        /// 现已改为「Phase 非空」或「字节已收齐」两条，语义才真的对应「没有网络流量」。
+        /// </para>
+        /// </summary>
+        private static async Task WatchStallAsync(
+            DownloadService service,
+            DownloadPackage package,
+            PauseToken pause,
+            Action<string> log,
+            CancellationToken stop,
+            Action onStall)
+        {
+            long last = -1;
+            int idleSeconds = 0;
+
+            try
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    await Task.Delay(1000, stop).ConfigureAwait(false);
+
+                    if (package == null || package.TotalFileSize <= 0)
+                    {
+                        continue;
+                    }
+
+                    if (pause != null && pause.IsPaused)
+                    {
+                        idleSeconds = 0;
+                        last = -1;
+                        continue;
+                    }
+
+                    if (package.Phase != null)
+                    {
+                        // 收尾/校验阶段：没有网络流量是正常的，不算假死。
+                        // （DownloadService 在 FlushAsync 前会 SchedulePhase("正在写入磁盘…")，
+                        //   校验前会 SchedulePhase("正在校验文件完整性…")，两段都被这里覆盖。）
+                        idleSeconds = 0;
+                        last = -1;
+                        continue;
+                    }
+
+                    // ⚠️ 这里**不能**再用 Package.IsSaving 当「正在收尾」的判据。
+                    //    OnDownloadStarted 就把它置 true、整个下载期间一直为 true，
+                    //    只在 OnDownloadFileCompleted 才清 —— 拿它当闸门等于把看门狗永久关掉。
+                    //    （v1 就是这么失效的：装了补丁但一次都没触发，现场 204KB 卡 2 分钟无日志。）
+                    long now = package.ReceivedBytesSize;
+
+                    if (package.TotalFileSize > 0 && now >= package.TotalFileSize)
+                    {
+                        // 字节已经全收齐，剩下的只是落盘/校验，不是网络假死。
+                        idleSeconds = 0;
+                        last = -1;
+                        continue;
+                    }
+
+                    if (now != last)
+                    {
+                        last = now;
+                        idleSeconds = 0;
+                        continue;
+                    }
+
+                    idleSeconds++;
+
+                    double pct = package.TotalFileSize > 0
+                        ? now * 100.0 / package.TotalFileSize
+                        : 0;
+                    int limit = pct >= StallTailPercent ? StallDetectSecondsTail : StallDetectSeconds;
+                    if (idleSeconds < limit)
+                    {
+                        continue;
+                    }
+
+                    if (log != null)
+                    {
+                        log(string.Format(
+                            "连续 {0} 秒没有任何字节进展（{1}/{2}，{3:0.0}%），判定这套连接已假死，"
+                            + "准备重建连接后从断点继续…",
+                            idleSeconds, now, package.TotalFileSize, pct));
+                    }
+
+                    try
+                    {
+                        onStall();
+                    }
+                    catch
+                    {
+                        // 回调异常不能挡住取消
+                    }
+
+                    try
+                    {
+                        service.CancelAsync();
+                    }
+                    catch
+                    {
+                        // 服务已结束时会抛，忽略
+                    }
+                    return;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 正常退出
+            }
+        }
 
         /// <summary>
         /// 按文件大小与实测速度估算需要多少次重取链。

@@ -72,6 +72,48 @@ public class Chunk
     public int SpeedReconnectCount { get; set; }
 
     /// <summary>
+    /// 最近一次「慢重连」发生的时刻（UTC 毫秒）。
+    /// 供 <see cref="TryTakeReconnectBudget"/> 计算冷却期。
+    /// </summary>
+    public long LastSpeedReconnectMs;
+
+    /// <summary>
+    /// 尝试领取一次「慢重连」额度（2026-11-28 修「尾部永久卡死」）。
+    ///
+    /// <para>🚨🚨 为什么改：原来的上限是**终身制** ——
+    /// 主下载期被 CDN 批量掐连接时（实测夸克每 ~8 秒掐 40~86 路），
+    /// 慢重连额度很快就烧满 3 次；等进度爬到 99%、只剩几路在磨时，
+    /// 看门狗日志已经永久静默 —— 慢连接既不能被换掉、又切不动片，直接卡死。
+    /// 用户暂停再恢复后立刻跑完，正是因为续传重建分片、额度归零重计。</para>
+    ///
+    /// <para>新语义：上限内正常消耗；超额后进入**限速阀**模式 ——
+    /// 距上次慢重连满 <paramref name="cooldownMs"/>（默认 60 秒）才放行一次，
+    /// 并把计数重置为 1。防重连风暴的语义保留（风暴间隔最多 60 秒一次），
+    /// 但尾部慢连接永远有下一次换节点的机会。</para>
+    /// </summary>
+    /// <param name="max">正常额度上限（<c>MaxSpeedReconnects</c>）。</param>
+    /// <param name="nowMs">当前时刻（UTC 毫秒）。</param>
+    /// <param name="cooldownMs">超额后的冷却时长（毫秒）。</param>
+    /// <returns>true = 本次允许重连（额度已消耗）；false = 冷却中，再等等。</returns>
+    public bool TryTakeReconnectBudget(int max, long nowMs, long cooldownMs)
+    {
+        if (SpeedReconnectCount < max)
+        {
+            SpeedReconnectCount++;
+            LastSpeedReconnectMs = nowMs;
+            return true;
+        }
+        // 超额：冷却满 60 秒才放行一次，并重置计数（给下一轮正常额度）。
+        if (nowMs - LastSpeedReconnectMs >= cooldownMs)
+        {
+            SpeedReconnectCount = 1;
+            LastSpeedReconnectMs = nowMs;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// 2026-11-05 新增：**外部请求换连接**的标志（由 <c>PreemptRound</c> 置位）。
     ///
     /// <para>

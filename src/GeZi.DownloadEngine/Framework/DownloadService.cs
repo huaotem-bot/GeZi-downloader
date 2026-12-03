@@ -197,6 +197,9 @@ public class DownloadService : AbstractDownloadService
     /// </summary>
     private int _climbCap;
 
+    /// <summary>微尾片日志只打一次（进入微尾片阶段时），避免每 2 秒刷屏。</summary>
+    private bool _microTailLogged;
+
     /// <summary>
     /// 收尾期**主动降并发**（2026-11-08 新增，取代已关闭的连接数爬山）。
     ///
@@ -2764,10 +2767,19 @@ public class DownloadService : AbstractDownloadService
             if (s.Value < threshold) slowCount++;
         }
 
+        // 🚨🚨 2026-11-28 修「99% 卡死」：收尾豁免门槛从 PreemptEndgameInflight(3)
+        //   放宽到至少 16 路在飞。
+        //   实测日志：夸克风控批量掐连接后只剩 5/512 路在飞、5/5 都慢 →
+        //   原判定「过半慢 = 整体限速」成立 → 抑制抢占 30 秒、且每轮续期 →
+        //   换连接和切片被**永久**压制，最后几百 KB 卡死。
+        //   真正的整体限速特征是大样本全员整齐慢（256 路 × 10KB/s ≈ 单 IP 配额）；
+        //   只有十几路时「全慢」更可能是掐剩下的慢连接 —— 此时抢占成本极低
+        //   （就几条连接），误判的代价是卡死，不判的代价只是偶尔多一次握手。
+        //   注意：放在**调用点**而不是 OverallSlowGate 内部 —— 判定器保持纯逻辑可自检。
         bool newlyLogged;
         bool skip = _overallSlow.Evaluate(
             speeds.Count, slowCount, active.Count,
-            Options.PreemptEndgameInflight, Options.OverallSlowMinSamples,
+            Math.Max(Options.PreemptEndgameInflight, 16), Options.OverallSlowMinSamples,
             Options.OverallSlowHoldMs,
             DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond,
             out newlyLogged);
@@ -2841,6 +2853,23 @@ public class DownloadService : AbstractDownloadService
 
             // ② 换连接额度用完 → 退化为切片（把剩余区间摊给别的 worker）。
             //    用保守下限（512KB），避免正常下载期把片切太碎。
+            //
+            // 🚨🚨 2026-11-28 修「99% 卡死」：队列已空（真收尾）时 512KB 下限切不动 ——
+            //   尾部片往往只剩 ~400KB，PreemptMinBytes 要求剩余 ≥ 2×512KB 才切，
+            //   于是慢片永远切不开、新 worker 永远没活干，只能干看慢片磨。
+            //   此时改用「救援切」：慢片只留 TailRefillMinBytes，大头（剩余 − 留头）
+            //   整段切给新连接。与 TryRefillTail 的下限同源，不会切出碎渣。
+            //   队列非空时保持原 512KB 二分不变（正常期不切碎）。
+            if (queue.Count == 0)
+            {
+                long keep = Options.TailRefillMinBytes;
+                long remain = RemainingOf(c);
+                if (remain >= keep * 2 && TrySplitChunkTail(c, queue, remain - keep))
+                {
+                    done++;
+                    continue;
+                }
+            }
             if (!TrySplitChunk(c, queue, cancel, Options.PreemptMinBytes))
                 continue;
             done++;
@@ -2941,7 +2970,36 @@ public class DownloadService : AbstractDownloadService
     /// 返回 0 表示「速度还测不出来」，调用方应保持原值 —— 绝不能把块算成 0 或极小值。
     /// </para>
     /// </summary>
-    private long AdaptiveTailSliceBytes()
+    /// <summary>
+    /// 「微尾片」阶段的门槛：全部活跃分片的剩余总量 ≤ 4MB 时，
+    /// 末段补片的切分下限从 <c>TailRefillMinBytes</c>(64KB) 降到 <see cref="MicroTailMinBytes"/>(8KB)。
+    ///
+    /// <para>
+    /// 为什么需要（2026-12-03 现场实测）：part07 剩 29706 字节、全挂在一条连接上，
+    /// 那条连接被服务端限到 0~6 KB/s，还每 10 秒被慢连接看门狗掐一次重建 ——
+    /// 最后 29KB 永远下不完。而 64KB 的下限让「把剩余量摊给所有 worker」这条设计
+    /// 在最后几十 KB 上恰好失效（切不动 ⇒ 只剩一条连接）。
+    /// </para>
+    /// </summary>
+    private const long MicroTailRemainBytes = 4L * 1024 * 1024;
+
+    /// <summary>
+    /// 微尾片阶段的最小片长（8KB）。
+    /// <para>
+    /// 依据：实测尾部单连接 2~6 KB/s，8KB 在 2KB/s 下也只要 4 秒 ——
+    /// 短于慢连接看门狗的 10 秒窗口，能在被掐断之前下完。
+    /// 再小就纯粹是拿 TLS 握手换字节，净亏。
+    /// </para>
+    /// </summary>
+    private const long MicroTailMinBytes = 8L * 1024;
+
+    /// <summary>
+    /// 微尾片阶段最多切成多少份（= 最多同时开多少条「只拉一小段」的连接）。
+    /// 64 是「够填满连接」与「不制造握手风暴」的折中：975KB 按 64 份 = 15KB/份。
+    /// </summary>
+    private const int MicroTailMaxPieces = 64;
+
+    private long AdaptiveTailSliceBytes(long minBytes)
     {
         try
         {
@@ -2959,7 +3017,9 @@ public class DownloadService : AbstractDownloadService
 
             // 🚨 2026-11-06：把算式抽到 Core 的纯计算类，算式与常量逐字不变，
             //    目的只是让它能被自检直接断言边界（可验证化），行为零变化。
-            return GeZi.Core.Support.DownloadSizing.AdaptiveSliceBytes(avgPerConn, Options.TailRefillMinBytes);
+            // 🚨 2026-12-03：下限改为参数 —— 微尾片阶段（剩余 ≤ 4MB）用 8KB，
+            //    否则 64KB 的下限会把「最后几十 KB」永远钉在一条连接上（见 TryRefillTail）。
+            return GeZi.Core.Support.DownloadSizing.AdaptiveSliceBytes(avgPerConn, minBytes);
         }
         catch
         {
@@ -2981,8 +3041,10 @@ public class DownloadService : AbstractDownloadService
                 return true;
 
             // 找「剩余量最大」的活跃分片。只切最大的那一刀，避免一次切太碎。
+            // 2026-12-03：顺手把**全部活跃分片的剩余总量**也统计出来 —— 微尾片的判定要用它。
             Chunk victim = null;
             long bestRemain = 0;
+            long remainTotalAll = 0;
             foreach (var kv in active)
             {
                 Chunk c = kv.Value;
@@ -2990,6 +3052,9 @@ public class DownloadService : AbstractDownloadService
                     continue;
                 long pos = Interlocked.Read(ref c.PositionRaw);
                 long remain = c.End - (c.Start + pos) + 1;
+                if (remain <= 0)
+                    continue;
+                remainTotalAll += remain;
                 if (remain > bestRemain)
                 {
                     bestRemain = remain;
@@ -3000,9 +3065,36 @@ public class DownloadService : AbstractDownloadService
             if (victim == null)
                 return false;
 
+            // 🚨🚨 2026-12-03（修「卡 99.9% 的最后一环」）—— 微尾片：
+            //
+            // 现场实测：part07 剩下 **29706 字节**，全部挂在**一条**连接上，
+            // 而这条连接被服务端限到 0~6 KB/s，还每 10 秒被慢连接看门狗掐一次重建
+            // ⇒ 最后 29KB 永远下不完，界面停在 99.9%。
+            //
+            // 为什么切不动：下面这条门槛用的是固定 64KB ——
+            //   · 剩余 29706 < 64KB × 2 = 131072 → 直接 return false，一刀都不切；
+            //   · 就算能切，TailShrink 的下限也是 64KB，切出来还是一片 64KB，
+            //     照样只占一条连接。
+            // ⇒ 剩余量见底时必须把**切分下限**一起降下来，否则「让全部 worker 并行冲完
+            //   最后一段」这个设计在最需要它的最后几十 KB 上恰好失效。
+            //
+            // 取值依据：单连接 5 秒能下完的量。实测尾部单连接 2~6 KB/s ⇒ 10~30KB；
+            // 取 8KB 留足余量，一片就算被限到 2KB/s 也只要 4 秒，
+            // 短于慢连接看门狗的 10 秒窗口，能在一轮里下完，不会被反复掐断。
+            long minTailBytes = Options.TailRefillMinBytes;
+            bool microTail = remainTotalAll > 0 && remainTotalAll <= MicroTailRemainBytes;
+            if (microTail)
+            {
+                minTailBytes = MicroTailMinBytes;
+            }
+            if (minTailBytes < 1)
+            {
+                minTailBytes = 1;
+            }
+
             // 剩余太小就别切了：切片本身要发一次新的 Range 请求（重新建连 + 握手），
-            // 剩余不足 2×TailRefillMinBytes 时切出来的两半都太小，纯亏。
-            if (bestRemain < Options.TailRefillMinBytes * 2)
+            // 剩余不足 2×下限时切出来的两半都太小，纯亏。
+            if (bestRemain < minTailBytes * 2)
                 return false;
 
             // ⚠️ 只在「确实有空闲 worker」时才补 —— 否则正常并发下载时每轮都切，
@@ -3094,13 +3186,31 @@ public class DownloadService : AbstractDownloadService
             //
             // baseSlice 取自适应值（单连接 5 秒能下完的量，夹 [minBytes, 4MB]），
             // 取不到速度时退回 TailRefillMinBytes —— 不能让「还没测出速度」把块算成 0。
-            long baseSlice = AdaptiveTailSliceBytes();
-            if (baseSlice < Options.TailRefillMinBytes)
-                baseSlice = Options.TailRefillMinBytes;
+            long baseSlice = AdaptiveTailSliceBytes(minTailBytes);
+            if (baseSlice < minTailBytes)
+                baseSlice = minTailBytes;
 
-            long sliceBytes = GeZi.Core.Support.DownloadSizing.TailShrink(remainTotal, target, baseSlice, Options.TailRefillMinBytes);
+            // 🚨 2026-12-03：微尾片阶段最多切 64 份。
+            //    剩余 975KB 若按 720 路均分会算出 1.3KB/份（夹到 8KB）⇒ 119 个 Range 请求，
+            //    每个都要一次 TLS 握手，握手开销会吃掉相当一部分尾部带宽。
+            //    按 64 份均分 ⇒ 每份 15KB、64 条连接并行，既能填满连接又不至于握手风暴。
+            int shrinkWorkers = microTail && target > MicroTailMaxPieces ? MicroTailMaxPieces : target;
+
+            long sliceBytes = GeZi.Core.Support.DownloadSizing.TailShrink(remainTotal, shrinkWorkers, baseSlice, minTailBytes);
             if (sliceBytes <= 0)
-                sliceBytes = Options.TailRefillMinBytes;
+                sliceBytes = minTailBytes;
+
+            // 微尾片阶段再加一道「份数上限」：TailShrink 在「剩余量 > workers × baseSlice」
+            // 时会返回 baseSlice 而不再均分，于是 3.5MB 会切出 114 片 —— 超出 64 片的预算。
+            // 这里按「总量 / 64」兜一次底，保证微尾片阶段的连接数始终有界。
+            if (microTail)
+            {
+                long byPieces = remainTotal / MicroTailMaxPieces;
+                if (byPieces > sliceBytes)
+                {
+                    sliceBytes = byPieces;
+                }
+            }
 
             // 按「份」切：从剩余量最大的片开始，每片切出 sliceBytes 一段塞回队列。
             //
@@ -3120,12 +3230,29 @@ public class DownloadService : AbstractDownloadService
                     break;
 
                 // candidates 已按剩余量降序：这个不够切，后面只会更小 → 真的收工。
-                if (RemainingOf(c) < sliceBytes + Options.TailRefillMinBytes)
+                if (RemainingOf(c) < sliceBytes + minTailBytes)
                     break;
 
                 // 从尾部切出 sliceBytes 一段（不是切一半）。切失败换下一个，不整体退出。
                 if (TrySplitChunkTail(c, queue, sliceBytes))
                     produced++;
+            }
+
+            // 微尾片一旦真的切出来了，打一条日志（每个任务只在进入/离开微尾片时各打一条，
+            // 不会每 2 秒刷屏）：用户能从日志直接确认「最后几十 KB 是不是被摊成多条连接」。
+            if (produced > 0)
+            {
+                if (microTail && !_microTailLogged)
+                {
+                    _microTailLogged = true;
+                    _logger?.LogInfo(string.Format(
+                        "微尾片：剩余 {0} 字节，本次切成 {1} 片（每片约 {2} 字节），把最后一段摊给多条连接并行拉。",
+                        remainTotal, produced, sliceBytes));
+                }
+            }
+            else if (!microTail && _microTailLogged)
+            {
+                _microTailLogged = false;
             }
 
             return produced > 0;
