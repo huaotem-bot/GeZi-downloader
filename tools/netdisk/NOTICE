@@ -1,0 +1,16 @@
+This standalone server adapter is licensed under AGPL-3.0-or-later.
+Protocol adaptation references GeZi Downloader (Copyright (C) 2026 Yi Yuan),
+https://github.com/huaotem-bot/GeZi-downloader, consulted 2026-12-16:
+- src/GeZi.Providers/Shared/PanUrlParser.cs
+- src/GeZi.Providers/Quark/QuarkClient.cs
+- src/GeZi.Providers/Uc/UcDriveClient.cs
+- src/GeZi.Providers/Aliyun/AliyunClient.cs
+- src/GeZi.Providers/Xunlei/XunleiClient.cs
+- src/GeZi.Core/Support/PanClientProfile.cs
+- src/GeZi.Providers/Qr/LoginQrService.cs
+- src/GeZi.Core/Support/QuarkConstants.cs
+
+This is a Python server implementation, not the Windows application or a claim
+of equivalent provider coverage. Windows login, transfer, signature generation,
+segmented downloads and automatic captcha solving are not ported.
+No provider account credentials or private chat data are included.

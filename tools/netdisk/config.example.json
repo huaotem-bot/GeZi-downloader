@@ -1,0 +1,6 @@
+{
+  "credentials_file": "/run/credentials/netdisk.service/accounts",
+  "openlist_config": "/run/netdisk/openlist.json",
+  "openlist_mounts": {"baidu": "$baidu"},
+  "allowed_hosts": ["netdisk:18766"]
+}

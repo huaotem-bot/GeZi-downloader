@@ -1,0 +1,7 @@
+__pycache__/
+.pytest_cache/
+.venv/
+config.json
+credentials*.json
+*.cred
+*-login.png

@@ -1,0 +1,18 @@
+name: Netdisk server adapter
+on:
+  pull_request:
+    paths: ['tools/netdisk/**', '.github/workflows/netdisk-server.yml']
+  push:
+    paths: ['tools/netdisk/**', '.github/workflows/netdisk-server.yml']
+permissions:
+  contents: read
+jobs:
+  adapter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r tools/netdisk/requirements.txt pytest pytest-asyncio
+      - run: python -m pytest tools/netdisk/test_adapter.py tools/netdisk/test_quark_login.py -q

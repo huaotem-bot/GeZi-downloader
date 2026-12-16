@@ -1,0 +1,20 @@
+[Unit]
+Description=Read-only netdisk share adapter
+After=network-online.target
+
+[Service]
+Type=simple
+User=netdisk
+Group=netdisk
+WorkingDirectory=/opt/netdisk
+LoadCredentialEncrypted=accounts:/etc/credstore.encrypted/netdisk-accounts
+ExecStart=/opt/netdisk/.venv/bin/python server.py --config /etc/netdisk/config.json
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
