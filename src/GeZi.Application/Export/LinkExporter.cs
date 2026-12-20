@@ -148,9 +148,10 @@ namespace GeZi.Services
                             sb.Append(" -o \"").Append(outPath).Append('"');
                         if (!string.IsNullOrEmpty(ua))
                             sb.Append(" -U \"").Append(ua).Append('"');
-                        // aria2 的自定义 header 需要逐条给出；Cookie 与 Referer
-                        // 都是防盗链校验项，缺任一都可能 403。
-                        sb.Append(" --header=\"Cookie: ").Append(cookie ?? "").Append('"');
+                        // aria2 的自定义 header 需要逐条给出；夸克/UC 缺 Cookie 可能 403，
+                        // 而阿里/迅雷使用预签名直链不需要 Cookie，空值时不输出无效空头。
+                        if (!string.IsNullOrEmpty(cookie))
+                            sb.Append(" --header=\"Cookie: ").Append(cookie).Append('"');
                         if (!string.IsNullOrEmpty(referer))
                             sb.Append(" --header=\"Referer: ").Append(referer).Append('"');
                         sb.AppendLine();

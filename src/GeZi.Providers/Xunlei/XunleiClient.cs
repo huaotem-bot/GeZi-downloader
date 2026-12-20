@@ -623,7 +623,7 @@ namespace GeZi.Providers.Xunlei
                             DownloadUrl = url,
                             Name = f.Name,
                             Size = f.Size > 0 ? f.Size : PanJson.AsLong(PanJson.Get(res, "size")),
-                            Md5 = f.Md5 ?? PanJson.AsString(PanJson.Get(res, "hash")),
+                            Md5 = NormalizeMd5OrNull(f.Md5 ?? PanJson.AsString(PanJson.Get(res, "hash"))),
                             Sha1 = f.Sha1,
                             Sha256 = f.Sha256,
                             // 这个 id 从此刻起归调用方管：下载结束由它调 CleanupStoredAsync 删。
@@ -1833,12 +1833,36 @@ namespace GeZi.Providers.Xunlei
                 IsDir = string.Equals(kind, "drive#folder", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(kind, "folder", StringComparison.OrdinalIgnoreCase),
                 Token = PanJson.AsString(PanJson.Get(d, "id")) ?? "",
-                Md5 = PanJson.AsString(PanJson.Get(d, "hash")),
+                Md5 = NormalizeMd5OrNull(PanJson.AsString(PanJson.Get(d, "hash"))),
                 // 2026-12-04（免转存）：分享条目里可能直接带直链。
                 // 只认这两个明确是「文件地址」的位置，媒体转码链不认。
                 DirectUrl = PanJson.AsString(PanJson.Get(d, "web_content_link"))
                             ?? PanJson.AsString(PanJson.GetPath(d, "link", "url")),
             };
+        }
+
+        /// <summary>
+        /// 迅雷接口返回的 <c>hash</c> 字段通常是 40 位十六进制 GCID（非标准 32 位 MD5）。
+        /// 仅在值为合法 32 位十六进制字符串时才视为 MD5，避免写入 <see cref="PanFileEntry.Md5"/>
+        /// 导致严格校验拿 32 位 MD5 摘要比对 40 位字符串而必然失败。
+        /// </summary>
+        private static string NormalizeMd5OrNull(string hash)
+        {
+            if (string.IsNullOrEmpty(hash))
+                return null;
+            string s = hash.Trim();
+            if (s.Length != 32)
+                return null;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                bool hex = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+                if (!hex)
+                    return null;
+            }
+            return s;
         }
 
         private static string Truncate(string s, int max)

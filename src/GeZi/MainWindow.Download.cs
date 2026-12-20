@@ -564,7 +564,9 @@ namespace GeZi
                 if (items == null || items.Count == 0) { Log("未取到任何直链"); return; }
 
                 var withUrl = items.Where(it => !string.IsNullOrEmpty(it.Url)).ToList();
-                int noUrl = items.Count - withUrl.Count;
+                // FetchItemsChunkedAsync / NoSaveGetItemsAsync 会直接跳过未取到直链的条目，
+                // 因此缺失数必须按展开后的原始文件总数（files.Count）计算，不能用 items.Count。
+                int noUrl = Math.Max(0, files.Count - withUrl.Count);
                 if (withUrl.Count == 0)
                 {
                     Log("全部条目都没有直链（分享可能已失效或限制游客下载）。");
@@ -932,8 +934,11 @@ namespace GeZi
                 list.Add(new LinkExporter.Item { Url = it.Url, OutputPath = rel });
             }
 
-            string text = LinkExporter.Build(list, QuarkConstants.DlUa,
-                ShareClient.CookieStr, QuarkConstants.Referer, format,
+            // 按当前任务来源网盘取对应的 UA / Cookie / Referer：
+            // 阿里/迅雷仅登录自家账号时 ShareClient 为 null，直接访问 ShareClient.CookieStr 会抛
+            // NullReferenceException；且不应把夸克的 UA/Cookie/Referer 写入非夸克网盘的导出命令。
+            string text = LinkExporter.Build(list, OwnDownloadUserAgent,
+                DownloadCookie, OwnDownloadReferer, format,
                 // 必须是绝对路径：Motrix 是独立进程，
                 // 它把 "." 解析成（实测落到了 D:\motrix\ 安装目录），
                 // 不是用户执行命令时所在的目录。curl/aria2c 没这问题（用户自己在 shell 里跑）。
@@ -1259,9 +1264,18 @@ namespace GeZi
             }
             if (need <= 0 || need <= free) return;
 
-            Log("网盘剩余空间可能不足：需要 " + Util.FormatSize(need)
-                + "，剩余 " + Util.FormatSize(free) + "；转存失败时会自动改用「免转存」路径。");
-            ShowIslandNotice("网盘空间可能不足，必要时自动走免转存");
+            if (LinkRoutePolicy.SupportsNoSaveDirectLink(kind))
+            {
+                Log("网盘剩余空间可能不足：需要 " + Util.FormatSize(need)
+                    + "，剩余 " + Util.FormatSize(free) + "；转存失败时会自动改用「免转存」路径。");
+                ShowIslandNotice("网盘空间可能不足，必要时自动走免转存");
+            }
+            else
+            {
+                Log("网盘剩余空间可能不足：需要 " + Util.FormatSize(need)
+                    + "，剩余 " + Util.FormatSize(free) + "；该网盘需先转存才能取直链，大文件可能会因空间不足跳过。");
+                ShowIslandNotice("网盘剩余空间不足，部分大文件可能无法取链");
+            }
         }
 
 
