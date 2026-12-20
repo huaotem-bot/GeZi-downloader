@@ -199,6 +199,7 @@ namespace GeZi.SelfTest
         Run("verify_expected_length", TestVerifyExpectedLength);
         Run("advisor_engine", TestAdvisorEngine);
         Run("update_asset", TestUpdateAsset);
+        Run("issue_58_fixes", TestIssue58Fixes);
             }
             catch (Exception ex)
             {
@@ -6850,6 +6851,86 @@ namespace GeZi.SelfTest
             Check("update_asset.pick_null",
                 UpdateAsset.PickPackageName(new[] { "GeZi-v2.4.3-win-x64.zip.sha256" }) == null);
             Check("update_asset.pick_null_list", UpdateAsset.PickPackageName(null) == null);
+        }
+
+        /// <summary>
+        /// Issue #58 回归测试：
+        /// 1) LinkExporter.Format.Aria2 在空 Cookie（阿里/迅雷预签名直链）时不输出空 Cookie 头；
+        /// 2) XunleiClient 不把 40 位 GCID/hash 误写入 Md5，只接受标准 32 位十六进制 MD5。
+        /// </summary>
+        private static void TestIssue58Fixes()
+        {
+            var items = new List<LinkExporter.Item>
+            {
+                new LinkExporter.Item { Url = "https://cdn.example.test/a.bin?sig=1", OutputPath = "dir\\a.bin" },
+            };
+
+            string ariaNoCookie = LinkExporter.Build(items, "TestUA/1.0", "", "https://pan.xunlei.com/", LinkExporter.Format.Aria2);
+            Check("issue58.aria2_omits_empty_cookie",
+                ariaNoCookie.IndexOf("Cookie:", StringComparison.OrdinalIgnoreCase) < 0
+                && ariaNoCookie.IndexOf("Referer: https://pan.xunlei.com/", StringComparison.Ordinal) >= 0,
+                ariaNoCookie);
+
+            string ariaNullCookie = LinkExporter.Build(items, "TestUA/1.0", null, "https://www.alipan.com/", LinkExporter.Format.Aria2);
+            Check("issue58.aria2_omits_null_cookie",
+                ariaNullCookie.IndexOf("Cookie:", StringComparison.OrdinalIgnoreCase) < 0,
+                ariaNullCookie);
+
+            string ariaWithCookie = LinkExporter.Build(items, "TestUA/1.0", "__puus=abc", "https://pan.quark.cn/", LinkExporter.Format.Aria2);
+            Check("issue58.aria2_keeps_cookie",
+                ariaWithCookie.IndexOf("--header=\"Cookie: __puus=abc\"", StringComparison.Ordinal) >= 0,
+                ariaWithCookie);
+
+            string curlNoCookie = LinkExporter.Build(items, "TestUA/1.0", "", "https://pan.xunlei.com/", LinkExporter.Format.Curl);
+            Check("issue58.curl_omits_empty_cookie",
+                curlNoCookie.IndexOf(" -b ", StringComparison.Ordinal) < 0,
+                curlNoCookie);
+
+            using (var server = new MockHttpServer(req =>
+            {
+                string path = req.Path ?? "";
+                bool isPost = string.Equals(req.Method, "POST", StringComparison.OrdinalIgnoreCase);
+
+                if (isPost && path.IndexOf("/drive/v1/share/restore", StringComparison.Ordinal) >= 0)
+                    return new MockHttpServer.MockResponse(
+                        "{\"params\":{\"trace_file_ids\":\"{\\\"x40\\\":\\\"n40\\\",\\\"x32\\\":\\\"n32\\\"}\"}}");
+                if (isPost && path.IndexOf("batchDelete", StringComparison.Ordinal) >= 0)
+                    return new MockHttpServer.MockResponse("{}");
+                if (isPost && path.IndexOf("/drive/v1/files", StringComparison.Ordinal) >= 0)
+                    return new MockHttpServer.MockResponse(
+                        "{\"file\":{\"id\":\"tmpdir\",\"name\":\"GeZi临时转存\",\"kind\":\"drive#folder\"}}");
+                if (path.IndexOf("/drive/v1/files/n40", StringComparison.Ordinal) >= 0)
+                    return new MockHttpServer.MockResponse(
+                        "{\"id\":\"n40\",\"name\":\"a.bin\",\"size\":10,\"hash\":\"3BCFED24EEB508A75F8368253ECA3BEBE92260F0\","
+                        + "\"web_content_link\":\"https://lixian.xunlei.test/a.bin\"}");
+                if (path.IndexOf("/drive/v1/files/n32", StringComparison.Ordinal) >= 0)
+                    return new MockHttpServer.MockResponse(
+                        "{\"id\":\"n32\",\"name\":\"b.bin\",\"size\":10,\"hash\":\"0123456789abcdef0123456789abcdef\","
+                        + "\"web_content_link\":\"https://lixian.xunlei.test/b.bin\"}");
+                if (path.IndexOf("/drive/v1/files", StringComparison.Ordinal) >= 0)
+                    return new MockHttpServer.MockResponse("{\"files\":[]}");
+                if (path.IndexOf("/drive/v1/share", StringComparison.Ordinal) >= 0)
+                    return new MockHttpServer.MockResponse(
+                        "{\"share_status\":\"OK\",\"pass_code_token\":\"PCTOK\",\"files\":["
+                        + "{\"id\":\"x40\",\"name\":\"a.bin\",\"size\":10,\"kind\":\"drive#file\",\"hash\":\"3BCFED24EEB508A75F8368253ECA3BEBE92260F0\"},"
+                        + "{\"id\":\"x32\",\"name\":\"b.bin\",\"size\":10,\"kind\":\"drive#file\",\"hash\":\"0123456789abcdef0123456789abcdef\"}]}");
+                return new MockHttpServer.MockResponse("{\"error\":\"unexpected\"}");
+            }))
+            {
+                using (var xl = new XunleiClient("PANTOK", "CAPTOK", server.BaseUrl, "DEV1"))
+                {
+                    var shareRef = new PanShareRef { Kind = PanKind.Xunlei, ShareId = "XLHASH" };
+                    var files = xl.ListShareAsync(shareRef, null).GetAwaiter().GetResult();
+                    Check("issue58.xl_40hex_not_md5_list", files != null && files.Count == 2 && files[0].Md5 == null,
+                        "md5=" + (files != null && files.Count > 0 ? files[0].Md5 : "null"));
+                    Check("issue58.xl_32hex_kept_md5_list", files != null && files.Count == 2 && files[1].Md5 == "0123456789abcdef0123456789abcdef");
+
+                    var links = xl.GetShareDownloadLinksAsync(shareRef, new List<PanFileEntry>(files)).GetAwaiter().GetResult();
+                    Check("issue58.xl_40hex_not_md5_link", links != null && links.Count == 2 && links[0].Md5 == null,
+                        "md5=" + (links != null && links.Count > 0 ? links[0].Md5 : "null"));
+                    Check("issue58.xl_32hex_kept_md5_link", links != null && links.Count == 2 && links[1].Md5 == "0123456789abcdef0123456789abcdef");
+                }
+            }
         }
     }
 
