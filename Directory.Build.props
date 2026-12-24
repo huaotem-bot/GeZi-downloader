@@ -18,6 +18,22 @@
   <PropertyGroup>
     <!-- 整个解决方案根目录 → /_/ -->
     <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
+
+    <!--
+      关掉 SourceLink 与未跟踪源文件内嵌（2026-12-24 新增）。
+
+      🚨 为什么：PathMap 只管 PDB 的「文档表」，管不了 SourceLink 块。
+      实测构建出来的 PDB 文档表 100% 是 /_/ 前缀（干净），但 PDB 里仍留有一段
+      SourceLink JSON，把本机仓库根原样写了进去：
+        {"documents":{"C:\\Users\\<用户名>\\Desktop\\gezi-downloader\\*":"https://raw.githubusercontent.com/..."}}
+      也就是说 PathMap 挡住了文档路径，却漏了 SourceLink 这条 —— 对外分发 PDB 时
+      依然会暴露本机用户名与仓库位置。
+
+      .NET 8+ SDK 对 git 仓库默认开启 SourceLink（本项目未显式引用 SourceLink 包），
+      因此必须在解决方案级显式关闭，而不是逐个项目改。
+    -->
+    <EnableSourceLink>false</EnableSourceLink>
+    <EmbedUntrackedSources>false</EmbedUntrackedSources>
   </PropertyGroup>
 
   <!--
