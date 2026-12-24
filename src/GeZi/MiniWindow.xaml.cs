@@ -87,13 +87,17 @@ namespace GeZi
         /// </summary>
         private void Refresh()
         {
-            var active = _all.Where(t => t.State == JobState.Downloading
+            var running = _all.Where(t => t.State == JobState.Downloading
                                       || t.State == JobState.Queued
-                                      || t.State == JobState.Paused
                                       || t.State == JobState.Cancelling).ToList();
+            var paused = _all.Where(t => t.State == JobState.Paused).ToList();
+            var active = running.Concat(paused).ToList();
             int finished = _all.Count(t => t.State == JobState.Completed);
 
-            TitleText.Text = active.Count == 0 ? "鸽子下载" : ("下载中（" + active.Count + "）");
+            // P0：暂停后不能仍显示“下载中/旧速度”。小窗与主窗用同一 TaskItem 状态。
+            TitleText.Text = running.Count > 0
+                ? ("下载中（" + running.Count + (paused.Count > 0 ? "，暂停 " + paused.Count : "") + "）")
+                : (paused.Count > 0 ? ("已暂停（" + paused.Count + "）") : "鸽子下载");
             RemainText.Text = active.Count == 0 ? "—" : (active.Count + " 个");
 
             // 「总进度」不写百分比，写**已完成数/总任务数**（用户要求）。
@@ -108,7 +112,7 @@ namespace GeZi
                 return;
             }
 
-            double speed = active.Sum(t => t.Speed);          // 字节/秒
+            double speed = running.Count == 0 ? 0 : running.Sum(t => Math.Max(0, t.Speed)); // 字节/秒
             TotalSpeedText.Text = speed > 0 ? Util.FormatSpeed((long)speed) : "0 B/s";
         }
 

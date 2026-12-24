@@ -106,6 +106,9 @@ namespace GeZi.DownloadEngine
         /// 只统计真正进了 <see cref="RunOneAsync"/> 主体、已经拿到并发槽的任务。
         /// </summary>
         private static readonly int[] PanRunning = new int[GeZi.Core.Support.PanConnBudget.PanCount];
+        // P0 事务化退出：跨调度器实例登记真正未完成的下载任务，退出时取消并等待它们完成最终落盘。
+        private static readonly ConcurrentDictionary<DownloadJob, Task> ActiveJobTasks =
+            new ConcurrentDictionary<DownloadJob, Task>();
 
         /// <summary>
         /// 每个**磁盘**当前正在跑的任务数（用于机械盘并发按盘聚合）。
@@ -292,7 +295,39 @@ namespace GeZi.DownloadEngine
             //   多任务（≥2）保持原有均分逻辑不变（已实测的预算分配不回退）。
             int planned = GeZi.Core.Support.DownloadSizing.PlannedConcurrency(jobs.Count, _maxConcurrent);
             var tasks = jobs.Select(job => RunOneAsync(job, _sem, planned, progress, globalCancel)).ToArray();
-            await Task.WhenAll(tasks).ConfigureAwait(false);
+            for (int i = 0; i < jobs.Count; i++) ActiveJobTasks[jobs[i]] = tasks[i];
+            try
+            {
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+            finally
+            {
+                foreach (DownloadJob job in jobs)
+                {
+                    Task t;
+                    if (ActiveJobTasks.TryGetValue(job, out t)) ActiveJobTasks.TryRemove(job, out t);
+                }
+            }
+        }
+
+        /// <summary>
+        /// P0：程序退出前给所有仍在跑的下载发真实取消（包括 Paused 的 Job），并等待其
+        /// FusionDownloader/DownloadService 完成最终 Flush + 保存断点 + 释放连接。
+        /// 返回超时前仍未完成的活跃任务数；0 表示全部有序收尾。
+        /// </summary>
+        public static async Task<int> CancelAllActiveAndWaitAsync(TimeSpan timeout)
+        {
+            KeyValuePair<DownloadJob, Task>[] snapshot = ActiveJobTasks.ToArray();
+            if (snapshot.Length == 0) return 0;
+            foreach (var kv in snapshot)
+            {
+                try { kv.Key.CancelJob(); } catch { }
+            }
+            Task all = Task.WhenAll(snapshot.Select(kv => kv.Value));
+            Task winner = await Task.WhenAny(all, Task.Delay(timeout)).ConfigureAwait(false);
+            if (winner != all) return snapshot.Count(kv => !kv.Value.IsCompleted);
+            try { await all.ConfigureAwait(false); } catch { }
+            return 0;
         }
 
         public void Dispose() => _sem.Dispose();
@@ -371,7 +406,11 @@ namespace GeZi.DownloadEngine
 
         private async Task RunOneAsync(DownloadJob job, SemaphoreSlim sem, int plannedConcurrency, IProgress<JobUpdate> progress, CancellationToken globalCancel)
         {
-            await sem.WaitAsync(globalCancel).ConfigureAwait(false);
+            using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(globalCancel, job.Cancel.Token))
+            {
+                try { await sem.WaitAsync(waitCts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+            }
 
             // 同路径互斥：抢不到就跳过（不排队），避免两个下载器同时写同一个文件。
             //

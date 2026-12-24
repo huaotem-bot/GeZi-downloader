@@ -169,6 +169,10 @@ public sealed class FileResumeStore : IResumeStore
 
                     break;
 
+                case "durable":
+                    state.DurableOnly = rest == "1";
+                    break;
+
                 case "chunk":
                     ResumeChunk chunk = ParseChunk(rest);
                     if (chunk == null)
@@ -221,6 +225,8 @@ public sealed class FileResumeStore : IResumeStore
         // 2026-11-04：写入源文件指纹，供 LoadResumeAsync 判断「是不是同一个源文件」。
         sb.Append("sourcekey ").Append(Encode(state.SourceKey)).Append('\n');
         sb.Append("saved ").Append(state.SavedAtUtc.Ticks.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        // P0 durable 水位凭证：缺这一行的旧文件不能把内存收到量当可恢复进度。
+        if (state.DurableOnly) sb.Append("durable 1\n");
 
         foreach (ResumeChunk c in state.Chunks)
         {

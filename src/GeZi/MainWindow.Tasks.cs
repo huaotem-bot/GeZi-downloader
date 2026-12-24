@@ -410,6 +410,9 @@ namespace GeZi
 
         private void OnJobUpdate(JobUpdate u)
         {
+            // P0：退出事务中取消的是“本次进程里的后台活”，不是用户的待续任务；
+            // 不能在 UI 上把它们记成 Cancelled，否则 SyncPending/恢复入口会以为用户主动放弃。
+            if (_exitSaving) return;
             var item = FindTaskRow(u.Job);
             if (item == null)
                 return;

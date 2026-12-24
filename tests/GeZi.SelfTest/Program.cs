@@ -44,7 +44,7 @@ namespace GeZi.SelfTest
     /// 零 NuGet 自测宿主：纯控制台断言 + 退出码。
     /// 覆盖不依赖网络/UI 的核心逻辑，能在 CI 与本地快速回归。
     /// </summary>
-    internal static class Program
+    internal static partial class Program
     {
         private static int _failed;
         private static string _tmp;
@@ -145,6 +145,13 @@ namespace GeZi.SelfTest
         Run("pending_canresume", TestPendingCanResume);
         Run("part_series_check", TestPartSeriesCheck);
         Run("file_verifier", TestFileVerifier);
+        Run("tail_trickle_policy", TestTailTricklePolicy);
+        Run("pause_io_cancellation", TestPauseIoCancellation);
+        Run("durable_write_watermark", TestDurableWriteWatermark);
+        Run("process_memory_guard", TestProcessMemoryGuard);
+        Run("tail_hedge_controller", TestTailHedgeController);
+        Run("tail_hedge_integration", TestTailHedgeIntegration);
+        Run("fusion_tail_hedge_e2e", TestFusionTailHedgeEndToEnd);
             }
             catch (Exception ex)
             {
@@ -478,6 +485,42 @@ namespace GeZi.SelfTest
                         hasSetting = r.ReadToEnd().IndexOf("线程: 256", StringComparison.Ordinal) >= 0;
                 }
                 Check("diag.includes_settings", hasSetting);
+                var summaryEntry = z.GetEntry("summary.json");
+                Check("diag.machine_summary_present", summaryEntry != null, "诊断包必须有独立 summary.json");
+            }
+
+            string zip2 = Path.Combine(_tmp, "diag-summary.zip");
+            var summary = new DiagnosticsSummary
+            {
+                Schema = "gezi.diagnostics.v1",
+                GeneratedUtc = "2026-12-24T00:00:00Z",
+                Memory = new DiagnosticsMemory { AvailableMb = 1234, TotalMb = 8192, GeziPrivateMb = 100, Pressure = "Healthy" },
+                Tasks = new List<DiagnosticsTask>
+                {
+                    new DiagnosticsTask
+                    {
+                        Name = "sample.bin", SpeedBps = 12345.5, ActiveConnections = 7, WorkerCount = 16,
+                        DoneBytes = 1000, DurableBytes = 900, ReceivedButNotDurableBytes = 100, BufferedWritePackets = 2,
+                        TotalBytes = 2000, Opened = 20, HeadersOk = 18, OpenFailed = 2, HttpError = 1,
+                        TtfbSamples = 18, TtfbAverageMs = 111.5, TtfbMinMs = 20, TtfbMaxMs = 900,
+                        TtfbBuckets = new List<long> { 2, 3, 4, 5, 3, 1, 0, 0 },
+                        RetryReadTimeout = 1, RetrySlowReconnect = 2, RetryLinkStalled = 0,
+                        HedgeSessions = 1, HedgeWins = 1, HedgeRepeatedBytes = 77,
+                    },
+                },
+                Totals = new DiagnosticsTotals { Tasks = 1, SpeedBps = 12345.5, DurableBytes = 900, HedgeSessions = 1, HedgeWins = 1 },
+            };
+            string path2 = DiagnosticsPack.Create(zip2, "GeZi", "test", "log", info, summary);
+            using (var z = ZipFile.OpenRead(path2))
+            {
+                var entry = z.GetEntry("summary.json");
+                string json = "";
+                if (entry != null) using (var r = new StreamReader(entry.Open())) json = r.ReadToEnd();
+                Check("diag.machine_summary_valid", json.Contains("\"schema\":\"gezi.diagnostics.v1\"")
+                    && json.Contains("\"ttfbBuckets\":[2,3,4,5,3,1,0,0]")
+                    && json.Contains("\"hedgeWins\":1") && json.Contains("\"durableBytes\":900")
+                    && !json.Contains("http://") && !json.Contains("Cookie"),
+                    "summary.json 缺少指标或泄露了直链/凭据字段");
             }
         }
 
@@ -3738,6 +3781,114 @@ namespace GeZi.SelfTest
             }
             Check("range.real_downgrade_detected", hit,
                 "同一秒内 50 条连接全回 200 必须被识别为真降级");
+        }
+
+        private static void TestTailTricklePolicy()
+        {
+            long total = 3L * 1024 * 1024 * 1024;
+            Check("tailpolicy.not_tail_early",
+                !TailTricklePolicy.IsTail(total, 100L * 1024 * 1024), "远离尾部不应触发");
+            Check("tailpolicy.zero_remaining_done",
+                !TailTricklePolicy.IsTail(total, total), "已完成不应触发");
+            Check("tailpolicy.true_slow_tail",
+                TailTricklePolicy.ShouldRescue(total, total - 2L * 1024 * 1024,
+                    TimeSpan.FromSeconds(31), 600_000), "2MiB 只剩19KB/s 级别应救");
+            Check("tailpolicy.too_early",
+                !TailTricklePolicy.ShouldRescue(total, total - 2L * 1024 * 1024,
+                    TimeSpan.FromSeconds(10), 200_000), "观察窗不足不应误杀正常收尾");
+            Check("tailpolicy.fast_tail_not_rescued",
+                !TailTricklePolicy.ShouldRescue(total, total - 8L * 1024 * 1024,
+                    TimeSpan.FromSeconds(31), 8L * 1024 * 1024), "正常高速尾部不应触发");
+            Check("tailpolicy.pause_zero_bytes_is_not_trickle",
+                !TailTricklePolicy.ShouldRescue(total, total - 2L * 1024 * 1024,
+                    TimeSpan.FromSeconds(300), 0), "零字节交给原停滞看门狗");
+        }
+
+        private static void TestPauseIoCancellation()
+        {
+            var src = new PauseTokenSource();
+            var token = src.Token;
+            CancellationToken first = token.PauseCancellation;
+            Check("pauseio.not_cancelled_initially", !first.IsCancellationRequested, "初始不应取消");
+            src.Pause();
+            Check("pauseio.cancelled_on_pause", first.IsCancellationRequested && token.IsPaused,
+                "暂停必须立刻取消在途 IO token");
+            Task wait = token.WaitWhilePausedAsync();
+            Check("pauseio.wait_blocks_while_paused", !wait.IsCompleted, "暂停闸门应阻塞");
+            CancellationToken second = token.PauseCancellation;
+            Check("pauseio.next_token_fresh", !second.IsCancellationRequested && second != first,
+                "下一次暂停要用新 token，不能沿用已取消的");
+            src.Resume();
+            Check("pauseio.resume_releases", wait.Wait(1000) && !token.IsPaused, "恢复必须唤醒");
+            src.Pause();
+            Check("pauseio.second_pause_cancels_fresh", second.IsCancellationRequested,
+                "恢复后的第二次暂停也要能打断在途 IO");
+            src.Resume();
+        }
+
+        private static void TestDurableWriteWatermark()
+        {
+            string path = Path.Combine(_tmp, "durable-watermark.bin");
+            var storage = new SharedFileStorage(path, 4096, 1024 * 1024, null);
+            try
+            {
+                storage.PauseWrites();
+                Thread.Sleep(150); // 让 Watcher 停在写盘闸门，无已取 batch
+                byte[] a = Enumerable.Repeat((byte)0xA5, 128).ToArray();
+                storage.WriteAsync(0, a, a.Length).GetAwaiter().GetResult();
+                long beforeResume = storage.GetDurablePosition(0, 4096);
+                Check("durable.paused_write_not_counted", beforeResume == 0,
+                    "暂停时仅入内存队列的字节不能算 durable，实际=" + beforeResume);
+                storage.ResumeWrites();
+                storage.FlushAsync().GetAwaiter().GetResult();
+                long afterFlush = storage.GetDurablePosition(0, 4096);
+                Check("durable.flushed_prefix_counted", afterFlush == 128,
+                    "排空并 Flush 后才可恢复128字节，实际=" + afterFlush);
+                byte[] gap = Enumerable.Repeat((byte)0x5A, 64).ToArray();
+                storage.WriteAsync(256, gap, gap.Length).GetAwaiter().GetResult();
+                storage.FlushAsync().GetAwaiter().GetResult();
+                Check("durable.gap_stops_prefix", storage.GetDurablePosition(0, 4096) == 128,
+                    "中间有洞时连续前缀仍只能到128");
+                byte[] fill = Enumerable.Repeat((byte)0x3C, 128).ToArray();
+                storage.WriteAsync(128, fill, fill.Length).GetAwaiter().GetResult();
+                storage.FlushAsync().GetAwaiter().GetResult();
+                Check("durable.merged_adjacent", storage.GetDurablePosition(0, 4096) == 320,
+                    "补齐空洞后 durable 前缀应合并到320，实际=" + storage.GetDurablePosition(0, 4096));
+            }
+            finally { try { storage.Dispose(); } catch { } }
+
+            // P0 新快照必须带 durable 凭证；旧格式缺该行时标记为未验证（由加载方保守处理）。
+            string key = Path.Combine(_tmp, "durable-resume.bin");
+            var modern = new ResumeState
+            {
+                TotalBytes = 100,
+                DurableOnly = true,
+                Chunks = new[] { new ResumeChunk { Start = 0, End = 99, Position = 50 } }
+            };
+            FileResumeStore.Instance.SaveAsync(key, modern, CancellationToken.None).GetAwaiter().GetResult();
+            string text = File.ReadAllText(key + ".geziresume");
+            ResumeState loaded = FileResumeStore.Instance.LoadAsync(key, CancellationToken.None).GetAwaiter().GetResult();
+            Check("durable.marker_written", text.Contains("durable 1") && loaded != null && loaded.DurableOnly,
+                "新快照应带 durable 1 凭证");
+            File.WriteAllText(key + ".geziresume", text.Replace("durable 1\n", ""));
+            ResumeState legacy = FileResumeStore.Instance.LoadAsync(key, CancellationToken.None).GetAwaiter().GetResult();
+            Check("durable.legacy_unverified", legacy != null && !legacy.DurableOnly,
+                "旧文件缺凭证应被识别为未验证，不能当 durable");
+        }
+
+        private static void TestProcessMemoryGuard()
+        {
+            const ulong gb = 1024UL * 1024 * 1024;
+            var healthy = new ProcessMemoryGuard.Sample { TotalPhysical = 16 * gb, AvailablePhysical = 9 * gb, ProcessPrivate = (long)(2 * gb) };
+            var soft = new ProcessMemoryGuard.Sample { TotalPhysical = 16 * gb, AvailablePhysical = (ulong)(1 * gb), ProcessPrivate = (long)gb };
+            var hardAvail = new ProcessMemoryGuard.Sample { TotalPhysical = 16 * gb, AvailablePhysical = (ulong)(400 * 1024 * 1024), ProcessPrivate = (long)gb };
+            var hardPrivate = new ProcessMemoryGuard.Sample { TotalPhysical = 8 * gb, AvailablePhysical = 4 * gb, ProcessPrivate = (long)(6 * gb) };
+            Check("memguard.healthy_not_throttled", ProcessMemoryGuard.Evaluate(healthy) == ProcessMemoryGuard.Pressure.Healthy, "健康内存不应干预");
+            Check("memguard.soft_warns_only", ProcessMemoryGuard.Evaluate(soft) == ProcessMemoryGuard.Pressure.Soft && !ProcessMemoryGuard.NextHold(ProcessMemoryGuard.Pressure.Soft, false), "软压力只预警，不自动停火");
+            Check("memguard.hard_available_holds", ProcessMemoryGuard.Evaluate(hardAvail) == ProcessMemoryGuard.Pressure.Hard && ProcessMemoryGuard.NextHold(ProcessMemoryGuard.Pressure.Hard, false), "整机可用内存逼近保留下限应暂歇");
+            Check("memguard.hard_private_holds", ProcessMemoryGuard.Evaluate(hardPrivate) == ProcessMemoryGuard.Pressure.Hard, "单进程吃超过总内存65%应暂歇");
+            Check("memguard.hysteresis_holds_soft", ProcessMemoryGuard.NextHold(ProcessMemoryGuard.Pressure.Soft, true), "暂歇后只在完全健康时恢复");
+            Check("memguard.hysteresis_releases_healthy", !ProcessMemoryGuard.NextHold(ProcessMemoryGuard.Pressure.Healthy, true), "恢复健康应自动续跑");
         }
 
         private static string Short(string s, int max = 12)

@@ -21,6 +21,92 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
     /// </summary>
     private readonly object _streamLock = new object();
 
+    // ---- P0 durable accounting -------------------------------------------------
+    // Chunk.Position 表示“已经从网络读进内存”，不是“已经写进文件”。
+    // 断点只能使用后者。每次把一批数据写入并 Flush 到 OS 后，在这里登记已持久化
+    // 的[start,end)区间；恢复快照按区间查询每个 chunk 真正可恢复的连续前缀。
+    private readonly object _durableLock = new object();
+    private readonly List<DurableRange> _durableRanges = new List<DurableRange>();
+
+    private struct DurableRange
+    {
+        public long Start;
+        public long End;
+    }
+
+    private void MarkDurable(long start, long length)
+    {
+        if (start < 0 || length <= 0) return;
+        long end = start + length;
+        if (end < start) return;
+        lock (_durableLock)
+        {
+            var merged = new List<DurableRange>(_durableRanges.Count + 1);
+            bool inserted = false;
+            foreach (DurableRange r in _durableRanges)
+            {
+                if (r.End < start)
+                {
+                    merged.Add(r);
+                }
+                else if (r.Start > end)
+                {
+                    if (!inserted)
+                    {
+                        merged.Add(new DurableRange { Start = start, End = end });
+                        inserted = true;
+                    }
+                    merged.Add(r);
+                }
+                else
+                {
+                    if (r.Start < start) start = r.Start;
+                    if (r.End > end) end = r.End;
+                }
+            }
+            if (!inserted)
+                merged.Add(new DurableRange { Start = start, End = end });
+            _durableRanges.Clear();
+            _durableRanges.AddRange(merged);
+        }
+    }
+
+    /// <summary>
+    /// 返回从 start 开始、在 [start,endExclusive) 内连续已写入并 Flush 的字节数。
+    /// 这是断点可以安全声明的 Position；未返回的内存队列/FileStream 用户态缓冲一律不算。
+    /// </summary>
+    public long GetDurablePosition(long start, long endExclusive)
+    {
+        if (endExclusive <= start) return 0;
+        lock (_durableLock)
+        {
+            long cursor = start;
+            foreach (DurableRange r in _durableRanges)
+            {
+                if (r.End <= cursor) continue;
+                if (r.Start > cursor) break;
+                if (r.End > cursor) cursor = r.End;
+                if (cursor >= endExclusive) return endExclusive - start;
+            }
+            if (cursor > endExclusive) cursor = endExclusive;
+            return cursor > start ? cursor - start : 0;
+        }
+    }
+
+    /// <summary>P0 诊断：当前已经 Flush 到 OS 的唯一文件字节总数。</summary>
+    public long DurableBytes
+    {
+        get
+        {
+            lock (_durableLock)
+            {
+                long n = 0;
+                foreach (DurableRange r in _durableRanges) n += r.End - r.Start;
+                return n;
+            }
+        }
+    }
+
     public string Path
     {
         get => _path;
@@ -60,6 +146,8 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
     public bool CanSeek => _stream?.CanSeek == true;
     public bool CanWrite => _stream?.CanWrite == true;
     public long Length => _stream?.Length ?? 0;
+    /// <summary>P0 诊断：已收到但仍在本进程内存队列、未写出到磁盘的 packet 数。</summary>
+    public int BufferedPacketCount => _inputBuffer?.Count ?? 0;
     public long Position
     {
         get => _stream?.Position ?? 0;
@@ -230,7 +318,7 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
                     //   ⇒ 写之前**再等一次闸门**：暂停时把已取出的这批留在内存里，
                     //      恢复后接着写，不丢包也不重复写。
                     await WaitWhileWritePausedAsync().ConfigureAwait(false);
-                    await WriteBatchOnFile(batch).ConfigureAwait(false);
+            await WriteBatchOnFile(batch).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -376,13 +464,16 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
     /// 仍在 16 个不同位置），只是把「每 64KB 跳一次」变成「每 2MB 跳一次」。
     /// </para>
     /// </summary>
-    private async Task WriteBatchOnFile(List<Packet> batch)
+    private Task WriteBatchOnFile(List<Packet> batch)
     {
+        // P0：本批写入后先 Flush 到 OS，再把已写区间计入 durable。见 WriteSegmentOnFile。
+        var written = new List<DurableRange>(batch.Count);
         if (batch.Count == 1)
         {
             // 低负载时（队列里只有一个）走原路径，零额外开销
-            await WritePacketOnFile(batch[0]).ConfigureAwait(false);
-            return;
+            WritePacketOnFile(batch[0], written);
+            FinishDurableBatch(written);
+            return Task.CompletedTask;
         }
 
         batch.Sort(ComparePacketByPosition);
@@ -406,7 +497,8 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
             if (j == i + 1)
             {
                 // 孤立的一块，不必复制
-                await WriteSegmentAsync(segStart, head.Data, 0, head.Length).ConfigureAwait(false);
+                WriteSegmentOnFile(segStart, head.Data, 0, head.Length);
+                written.Add(new DurableRange { Start = segStart, End = segStart + head.Length });
             }
             else
             {
@@ -422,7 +514,8 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
 
                 Logger?.LogDebug(
                     $"ConcurrentStream: 合并写入 {j - i} 块 / {segLen} 字节 @ {segStart}");
-                await WriteSegmentAsync(segStart, merged, 0, segLen).ConfigureAwait(false);
+                WriteSegmentOnFile(segStart, merged, 0, segLen);
+                written.Add(new DurableRange { Start = segStart, End = segStart + segLen });
             }
 
             for (int k = i; k < j; k++)
@@ -430,6 +523,21 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
 
             i = j;
         }
+        FinishDurableBatch(written);
+        return Task.CompletedTask;
+    }
+
+    private void FinishDurableBatch(List<DurableRange> ranges)
+    {
+        if (ranges == null || ranges.Count == 0) return;
+        // 把本批数据从 FileStream 的托管缓冲区推进到操作系统。只有成功返回才算 durable；
+        // 进程退出时 OS 会保留已写入的文件页，不会再出现“快照说写了、内存包还在”的问题。
+        lock (_streamLock)
+        {
+            if (_stream != null && _stream.CanWrite) _stream.Flush();
+        }
+        foreach (DurableRange r in ranges)
+            MarkDurable(r.Start, r.End - r.Start);
     }
 
     private static int ComparePacketByPosition(Packet a, Packet b)
@@ -439,7 +547,7 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
         return a.EndOffset.CompareTo(b.EndOffset);
     }
 
-    private async Task WriteSegmentAsync(long position, byte[] data, int offset, int length)
+    private void WriteSegmentOnFile(long position, byte[] data, int offset, int length)
     {
         // 🚨 _stream（FileStream）不是线程安全的，必须把「定位 + 写」和 FlushAsync 串行化。
         // 2026-10-24 实测：续传保存器每 3 秒调一次 Storage.FlushAsync()，
@@ -454,7 +562,6 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
             _stream.Write(data, offset, length);
         }
 
-        return;
     }
 
     public long Seek(long offset, SeekOrigin origin)
@@ -475,9 +582,10 @@ public class ConcurrentStream : TaskStateManagement, IDisposable
         }
     }
 
-    private async Task WritePacketOnFile(Packet packet)
+    private void WritePacketOnFile(Packet packet, List<DurableRange> written)
     {
-        await WriteSegmentAsync(packet.Position, packet.Data, 0, packet.Length).ConfigureAwait(false);
+        WriteSegmentOnFile(packet.Position, packet.Data, 0, packet.Length);
+        written.Add(new DurableRange { Start = packet.Position, End = packet.Position + packet.Length });
         packet.Dispose();
     }
 

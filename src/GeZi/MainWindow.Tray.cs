@@ -186,10 +186,52 @@ namespace GeZi
         }
 
 
-        /// <summary>真正退出程序：清托盘 → 关小窗 → 关主窗 → Shutdown。</summary>
-        private void ExitApp()
+        private bool _exitTransactionRunning;
+
+        /// <summary>
+        /// P0：真正退出程序 = 取消并等待下载收尾 → 最终刷盘/断点 → 最终保存任务清单 → 清托盘/关窗/Shutdown。
+        /// 以前这里直接关进程，暂停时内存队列里的数据会随进程消失，而快照可能已把它们记成完成。
+        /// </summary>
+        private async void ExitApp()
         {
+            if (_exitTransactionRunning) return;
+            _exitTransactionRunning = true;
             _exiting = true;
+            try
+            {
+                _exitSaving = true;
+                try { Title = "鸽子下载 · 正在保存进度并退出…"; } catch { }
+                try { if (PauseAllBtn != null) PauseAllBtn.IsEnabled = false; } catch { }
+                LogDetail("正在取消剩余下载、排空写队列并保存最终断点，请稍候…");
+                TimeSpan grace = TimeSpan.FromSeconds(30);
+                int remaining = 0;
+                try
+                {
+                    remaining = await GeZi.DownloadEngine.DownloadScheduler
+                        .CancelAllActiveAndWaitAsync(grace).ConfigureAwait(true);
+                }
+                catch (Exception ex)
+                {
+                    LogDetail("退出时等待下载收尾异常（仍会保存已有可靠进度）：" + ex.Message);
+                }
+                if (remaining > 0)
+                    LogDetail("退出等待超时：仍有 " + remaining + " 个活跃任务未完全退出；仅保存已确认 durable 的断点。");
+                else
+                    LogDetail("下载线程已停止，写队列已排空；正在提交最终任务清单…");
+
+                // 退出取消期间的 JobUpdate(Cancelled) 被 OnJobUpdate 忽略，因此这里仍保留退出前
+                // 的 Running/Paused/Queued 状态，强制同步一次，下次启动才能继续。引擎已在取消
+                // catch 中 force Flush + 写 durable 快照。
+                _pendingLightSig = -1;
+                _pendingSig = null;
+                SyncPending();
+                LogDetail("最终任务清单已保存。");
+            }
+            catch (Exception ex)
+            {
+                try { LogDetail("退出保存阶段异常：" + ex.Message); } catch { }
+            }
+            _exitSaving = false;
             // 🚨 ThemeManager.ThemeChanged 是**静态**事件，订阅者会被它一直抓着。
             // 不解绑的话：静态事件根 → 这个 MainWindow 的委托 → 整个可视树，
             // 窗口关了也回收不掉（关窗后仍能收到主题通知，然后往一个已关闭的窗口上 BeginInvoke）。

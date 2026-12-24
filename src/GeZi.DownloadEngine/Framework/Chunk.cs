@@ -98,6 +98,52 @@ public class Chunk
     /// </summary>
     private int _externalReconnectRequested;
 
+    // P0/GZ-002：尾部竞速期间本分片只允许一个赢家提交，抢占/末段切分不得再把 End 改小。
+    // 切分方先拿 _chunkTableLock 再进入本闸门；竞速方只进入本闸门，锁顺序单向。
+    private readonly object _tailHedgeGate = new object();
+    private bool _tailHedgeClaimed;
+
+    internal object TailHedgeGate { get { return _tailHedgeGate; } }
+    internal bool TailHedgeClaimed { get { lock (_tailHedgeGate) return _tailHedgeClaimed; } }
+
+    /// <summary>冻结当前剩余区间 [Start+Position, End]。返回 false 表示已有竞速或分片已完成。</summary>
+    internal bool TryBeginTailHedge(out long absoluteStart, out long claimedEnd)
+    {
+        lock (_tailHedgeGate)
+        {
+            absoluteStart = -1;
+            claimedEnd = -1;
+            if (_tailHedgeClaimed) return false;
+            long pos = Interlocked.Read(ref PositionRaw);
+            if (pos < 0 || pos >= Length) return false;
+            absoluteStart = Start + pos;
+            claimedEnd = End;
+            _tailHedgeClaimed = true;
+            return absoluteStart <= claimedEnd;
+        }
+    }
+
+    /// <summary>唯一赢家已经完整入写队列：在同一闸门下推进 Position，然后才允许释放认领。</summary>
+    internal bool CommitTailHedgePosition(long expectedPosition, long newPosition)
+    {
+        lock (_tailHedgeGate)
+        {
+            if (!_tailHedgeClaimed) return false;
+            if (Interlocked.Read(ref PositionRaw) != expectedPosition) return false;
+            if (newPosition < expectedPosition || newPosition > Length) return false;
+            Interlocked.Exchange(ref PositionRaw, newPosition);
+            return true;
+        }
+    }
+
+    internal void ReleaseTailHedgeClaim()
+    {
+        lock (_tailHedgeGate)
+        {
+            _tailHedgeClaimed = false;
+        }
+    }
+
     /// <summary>外部请求换连接（PreemptRound 调用）。</summary>
     public void RequestExternalReconnect()
     {

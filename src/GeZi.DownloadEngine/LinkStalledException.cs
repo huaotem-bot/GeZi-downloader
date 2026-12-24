@@ -19,8 +19,16 @@ namespace GeZi.DownloadEngine
     /// </summary>
     public sealed class LinkStalledException : Exception
     {
+        /// <summary>P0：true = 还剩少量字节但长期低速涓流，主动换新链/新连接抢救。</summary>
+        public bool TailTrickle { get; private set; }
+
         public LinkStalledException(string message) : base(message) { }
 
         public LinkStalledException(string message, Exception inner) : base(message, inner) { }
+
+        public LinkStalledException(string message, bool tailTrickle) : base(message)
+        {
+            TailTrickle = tailTrickle;
+        }
     }
 }

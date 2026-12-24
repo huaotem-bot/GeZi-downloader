@@ -750,7 +750,101 @@ namespace GeZi
                         PanUrlParser.DisplayNameOf(k), state));
                 }
 
-                string path = DiagnosticsPack.Create(dlg.FileName, "鸽子下载 GeZi", version, logText, info);
+                // P0/GZ-001：把引擎已采集的 durable/内存/逐连接首包直方图/重试分类写入诊断包，
+                // 同时生成独立机器可读 summary.json。只写计数，不写 Cookie/直链/目标路径。
+                GeZi.Services.DiagnosticsSummary diagSummary = null;
+                try
+                {
+                    var mem = ProcessMemoryGuard.Read();
+                    var pressure = ProcessMemoryGuard.Evaluate(mem);
+                    info.Add(new KeyValuePair<string, string>("整机内存护栏快照",
+                        "可用 " + (mem.AvailablePhysical / 1048576UL) + " MB / 总 "
+                        + (mem.TotalPhysical / 1048576UL) + " MB / GeZi 私有 "
+                        + (Math.Max(0, mem.ProcessPrivate) / 1048576) + " MB / 判定 "
+                        + pressure));
+                    diagSummary = new GeZi.Services.DiagnosticsSummary
+                    {
+                        Schema = "gezi.diagnostics.v1",
+                        GeneratedUtc = DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture),
+                        Memory = new GeZi.Services.DiagnosticsMemory
+                        {
+                            AvailableMb = (long)(mem.AvailablePhysical / 1048576UL),
+                            TotalMb = (long)(mem.TotalPhysical / 1048576UL),
+                            GeziPrivateMb = Math.Max(0, mem.ProcessPrivate) / 1048576,
+                            Pressure = pressure.ToString(),
+                        },
+                        Tasks = new List<GeZi.Services.DiagnosticsTask>(),
+                        Totals = new GeZi.Services.DiagnosticsTotals(),
+                    };
+                    foreach (var kv in _diagLatest)
+                    {
+                        DiagnosticsSnapshot s;
+                        if (kv.Value == null) continue;
+                        s = kv.Value;
+                        info.Add(new KeyValuePair<string, string>(
+                            "引擎快照 " + (s.Name ?? System.IO.Path.GetFileName(kv.Key)),
+                            string.Format("速度 {0:0} B/s / 活跃 {1}/{2} / 已收 {3} / durable {4} / 未落盘 {5} / 内存待写包 {6} / 时间 {7:HH:mm:ss}",
+                                s.Speed, s.ActiveConnections, s.WorkerCount, s.DoneBytes,
+                                s.DurableDoneBytes, s.ReceivedButNotDurableBytes,
+                                s.BufferedWritePackets, s.Timestamp)));
+                        var task = new GeZi.Services.DiagnosticsTask
+                        {
+                            Name = s.Name,
+                            SpeedBps = s.Speed,
+                            ActiveConnections = s.ActiveConnections,
+                            WorkerCount = s.WorkerCount,
+                            DoneBytes = s.DoneBytes,
+                            DurableBytes = s.DurableDoneBytes,
+                            ReceivedButNotDurableBytes = s.ReceivedButNotDurableBytes,
+                            BufferedWritePackets = s.BufferedWritePackets,
+                            TotalBytes = s.TotalBytes,
+                        };
+                        if (s.Transfer != null)
+                        {
+                            var m = s.Transfer;
+                            task.Opened = m.Opened;
+                            task.HeadersOk = m.HeadersOk;
+                            task.OpenFailed = m.OpenFailed;
+                            task.HttpError = m.HttpError;
+                            task.TtfbSamples = m.TtfbSamples;
+                            task.TtfbAverageMs = Math.Round(m.TtfbAverageMs, 2);
+                            task.TtfbMinMs = m.TtfbMinMs;
+                            task.TtfbMaxMs = m.TtfbMaxMs;
+                            task.TtfbBuckets = m.TtfbBuckets != null ? new List<long>(m.TtfbBuckets) : new List<long>();
+                            task.RetryReadTimeout = m.RetryReadTimeout;
+                            task.RetryTransportClosed = m.RetryTransportClosed;
+                            task.RetryTransportError = m.RetryTransportError;
+                            task.RetryRangeIgnored = m.RetryRangeIgnored;
+                            task.RetrySlowReconnect = m.RetrySlowReconnect;
+                            task.RetryLinkStalled = m.RetryLinkStalled;
+                            task.HedgeSessions = m.HedgeSessions;
+                            task.HedgeWins = m.HedgeWins;
+                            task.HedgeFailed = m.HedgeFailed;
+                            task.HedgeRepeatedBytes = m.HedgeRepeatedBytes;
+                            info.Add(new KeyValuePair<string, string>("逐连接首包与重试 " + (s.Name ?? "-"),
+                                string.Format("建连 {0} / 响应头成功 {1} / 打开失败 {2}（HTTP错误 {3}）/ TTFB 样本 {4} 均值 {5:0.0} ms 范围 {6}-{7} ms / 桶[≤50,≤100,≤250,≤500,≤1000,≤2000,≤5000,>5000]={8} / 重试[超时 {9}, 连接关 {10}, 传输 {11}, 忽略Range {12}, 慢换链 {13}, 停滞换链 {14}] / 尾部竞速 {15} 次, 对冲胜 {16}, 失败 {17}, 重复字节 {18}",
+                                    m.Opened, m.HeadersOk, m.OpenFailed, m.HttpError, m.TtfbSamples, m.TtfbAverageMs,
+                                    m.TtfbMinMs, m.TtfbMaxMs, string.Join(",", m.TtfbBuckets ?? new long[0]),
+                                    m.RetryReadTimeout, m.RetryTransportClosed, m.RetryTransportError,
+                                    m.RetryRangeIgnored, m.RetrySlowReconnect, m.RetryLinkStalled,
+                                    m.HedgeSessions, m.HedgeWins, m.HedgeFailed, m.HedgeRepeatedBytes)));
+                        }
+                        diagSummary.Tasks.Add(task);
+                        diagSummary.Totals.Tasks++;
+                        diagSummary.Totals.SpeedBps += s.Speed;
+                        diagSummary.Totals.ActiveConnections += s.ActiveConnections;
+                        diagSummary.Totals.DurableBytes += s.DurableDoneBytes;
+                        diagSummary.Totals.ReceivedButNotDurableBytes += s.ReceivedButNotDurableBytes;
+                        diagSummary.Totals.BufferedWritePackets += s.BufferedWritePackets;
+                        diagSummary.Totals.HedgeSessions += task.HedgeSessions;
+                        diagSummary.Totals.HedgeWins += task.HedgeWins;
+                        diagSummary.Totals.Retries += task.RetryReadTimeout + task.RetryTransportClosed + task.RetryTransportError
+                            + task.RetryRangeIgnored + task.RetrySlowReconnect + task.RetryLinkStalled;
+                    }
+                }
+                catch { /* 诊断摘要失败不影响导出 */ }
+
+                string path = DiagnosticsPack.Create(dlg.FileName, "鸽子下载 GeZi", version, logText, info, diagSummary);
                 LogDetail("诊断包已导出: " + path);
             }
             catch (Exception ex)

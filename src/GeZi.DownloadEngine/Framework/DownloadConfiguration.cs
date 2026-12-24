@@ -624,6 +624,15 @@ public class DownloadConfiguration : ICloneable, INotifyPropertyChanged
     }
 
     /// <summary>
+    /// P0/GZ-002 尾部多路竞速的进程级自适应闸门。null = 不启用；
+    /// FusionDownloader 生产配置显式使用 <c>TailHedgeController.Global</c>，便于跨任务共享内存预算。
+    /// </summary>
+    public GeZi.Core.Support.TailHedgeController TailHedgeController { get; set; }
+
+    /// <summary>P0/GZ-001：单任务连接首包/重试/尾部竞速计数容器；null = 不采集。</summary>
+    public GeZi.DownloadEngine.Diagnostics.TransferMetrics TransferMetrics { get; set; }
+
+    /// <summary>
     /// 「服务端忽略 Range」的容忍次数（默认 3，对齐 refs/YunX 的 RANGE_IGNORED_TOLERANCE）。
     /// 只在不传 <see cref="RangeDowngrade"/> 时无意义；≤0 时按默认值处理。
     /// </summary>

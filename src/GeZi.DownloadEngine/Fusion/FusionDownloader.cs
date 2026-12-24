@@ -135,6 +135,7 @@ namespace GeZi.DownloadEngine
             int maxRefreshes = MaxLinkRefreshes;
             bool maxRefreshesSized = false;
             int refreshes = 0;
+            int tailTrickleRefreshes = 0;
             int quickFailStreak = 0;
             string currentUrl = job.Url;
             long expectedTotal = 0;
@@ -240,6 +241,8 @@ namespace GeZi.DownloadEngine
                     }
                 };
 
+            DiagnosticsSnapshot lastDiagSnapshot = null;
+            Action emitFinalDiagnostics = null;
             if (progress != null || diagnostics != null)
             {
                 // 诊断节流：进度事件每个分片完成都会触发（256 并发时非常密），
@@ -287,7 +290,10 @@ namespace GeZi.DownloadEngine
                         lastDiagMs = nowMs;
                         try
                         {
-                            diagnostics(new DiagnosticsSnapshot
+                            var shared = service.Package?.Storage as SharedFileStorage;
+                            long durableDone = shared != null ? shared.DurableBytes : e.ReceivedBytesSize;
+                            long memDone = Math.Max(0, e.ReceivedBytesSize);
+                            var snapshot = new DiagnosticsSnapshot
                             {
                                 Name = Path.GetFileName(job.Dest),
                                 Dest = job.Dest,
@@ -295,10 +301,41 @@ namespace GeZi.DownloadEngine
                                 ActiveConnections = e.ActiveChunks,
                                 WorkerCount = workerCount,
                                 DoneBytes = e.ReceivedBytesSize,
+                                DurableDoneBytes = durableDone,
+                                ReceivedButNotDurableBytes = Math.Max(0, memDone - durableDone),
+                                BufferedWritePackets = shared != null ? shared.BufferedPacketCount : 0,
                                 TotalBytes = e.TotalBytesToReceive,
                                 MergeMode = false,
+                                Transfer = options.TransferMetrics != null ? options.TransferMetrics.Snapshot() : null,
                                 Timestamp = DateTime.Now,
-                            });
+                            };
+                            lastDiagSnapshot = snapshot;
+                            diagnostics(snapshot);
+                            if (emitFinalDiagnostics == null)
+                            {
+                                // 最后一次进度回调后可能马上成功收尾（小于 2 秒节流窗）；最终快照必须补发，
+                                // 否则尾部竞速/末次重试的计数不会进入诊断包。
+                                emitFinalDiagnostics = () =>
+                                {
+                                    DiagnosticsSnapshot b = lastDiagSnapshot;
+                                    var final = new DiagnosticsSnapshot
+                                    {
+                                        Name = b != null ? b.Name : Path.GetFileName(job.Dest),
+                                        Dest = job.Dest,
+                                        Speed = b != null ? b.Speed : 0,
+                                        ActiveConnections = b != null ? b.ActiveConnections : 0,
+                                        WorkerCount = workerCount,
+                                        DoneBytes = b != null ? b.DoneBytes : 0,
+                                        DurableDoneBytes = b != null ? b.DurableDoneBytes : 0,
+                                        ReceivedButNotDurableBytes = b != null ? b.ReceivedButNotDurableBytes : 0,
+                                        BufferedWritePackets = b != null ? b.BufferedWritePackets : 0,
+                                        TotalBytes = b != null ? b.TotalBytes : 0,
+                                        Transfer = options.TransferMetrics != null ? options.TransferMetrics.Snapshot() : null,
+                                        Timestamp = DateTime.Now,
+                                    };
+                                    diagnostics(final);
+                                };
+                            }
                         }
                         catch
                         {
@@ -328,7 +365,7 @@ namespace GeZi.DownloadEngine
             // 暂停 → 轮询我们的 PauseToken 并映射到 bezzad 的 Pause/Resume。
             // 为什么用轮询而不是事件：PauseToken 没有变更事件，而 100ms 的轮询开销可以忽略。
             var pauseWatchCts = new CancellationTokenSource();
-            Task pauseWatch = WatchPauseAsync(service, pause, pauseWatchCts.Token);
+            Task pauseWatch = WatchPauseAsync(service, pause, pauseWatchCts.Token, log);
 
                 var package = new DownloadPackage { FileName = job.Dest };
                 try
@@ -374,6 +411,11 @@ namespace GeZi.DownloadEngine
                         // ignore
                     }
                     pauseWatchCts.Dispose();
+                }
+
+                if (emitFinalDiagnostics != null)
+                {
+                    try { emitFinalDiagnostics(); } catch { /* 最终快照失败不影响结果 */ }
                 }
 
                 if (cancel.IsCancellationRequested || cancelled)
@@ -446,17 +488,22 @@ namespace GeZi.DownloadEngine
                 }
 
                 LinkRefreshReason reason = ClassifyLinkError(failure);
+                LinkStalledException stalledFailure = failure as LinkStalledException;
+                bool tailTrickle = stalledFailure != null && stalledFailure.TailTrickle;
                 if (reason != LinkRefreshReason.None
                     && job.LinkRefresher != null
                     && quickFailStreak < MaxQuickFailStreak
-                    && refreshes < maxRefreshes)
+                    && refreshes < maxRefreshes
+                    && (!tailTrickle || tailTrickleRefreshes < GeZi.Core.Support.TailTricklePolicy.MaxRefreshesPerRun))
                 {
                     refreshes++;
+                    if (tailTrickle) tailTrickleRefreshes++;
                     if (log != null)
                     {
                         log(string.Format(
-                            "直链{0}，正在重新取链（第 {1}/{2} 次）…",
-                            DescribeRefreshReason(reason), refreshes, maxRefreshes));
+                            "直链{0}，正在重新取链（第 {1}/{2} 次）{3}…",
+                            DescribeRefreshReason(reason), refreshes, maxRefreshes,
+                            tailTrickle ? "；这是慢尾抢救，本次任务最多2次" : ""));
                     }
 
                     string fresh = null;
@@ -638,6 +685,10 @@ namespace GeZi.DownloadEngine
                 ParallelCount = eff,
                 // 64 KB 读缓冲：实测 64 KB / 256 KB / 1 MB 三者速度无差别，取中间值减少小包。
                 BufferBlockSize = 64 * 1024,
+                // P0：写入队列必须有界。默认 0 会被 ConcurrentPacketBuffer 解释为 long.MaxValue；
+                // 慢盘/暂停时读端可无限把已读 packet 堆进托管内存。128 MiB/任务足以吸收
+                // 写合并与暂时抖动，超过则由生产者背压，不允许把整机内存吃光。
+                MaximumMemoryBufferBytes = 128L * 1024 * 1024,
                 // 必须显式设：bezzad 默认 1000ms，慢一点的连接会被判超时反复重试。
                 Timeout = 15000,
                 RequestConfiguration = request,
@@ -665,7 +716,10 @@ namespace GeZi.DownloadEngine
                 //   依据 refs/YunX 的 ElasticAllocator：尾部把块压到 remaining/workers，
                 //   下限 MIN_TAIL_BLOCK 取 64KB；这里保守取 256KB
                 //   （每片仍要一次 Range 请求，太碎会拖慢快连接）。
-                TailRefillMinBytes = 256L * 1024,
+                // P0：尾部最小粒度从 256 KiB 降到 64 KiB。仅当队列空、确有闲 worker 时
+                // TryRefillTail 才切；高速前段不受影响。更小的合理粒度让最后几 MB
+                // 能真正利用更多空闲连接，而不是 8 条慢连接硬磨。
+                TailRefillMinBytes = 64L * 1024,
                 // 慢连接看门狗：低于 16 KB/s 持续 10 秒就主动断开重连（换条新 TCP 连接）。
                 // 实测（8MB/8 线程，首连接 8 KB/s、其余 60 KB/s）：
                 //   关闭 → 126.6 秒；开启 → 22.5 秒，快 5.6 倍。
@@ -708,12 +762,15 @@ namespace GeZi.DownloadEngine
                 //    共享会让 A 任务的偶发 200 累加到 B 任务上，把好好的任务作废。
                 //    语义见 RangeDowngradeGate：窗口内 ≤3 次只重试，超过才判致命。
                 RangeDowngrade = new GeZi.Core.Support.RangeDowngradeGate(),
+                // P0/GZ-002：生产引擎接入尾部多路竞速。只接管小尾慢连接；护栏、记忆和预算跨任务共享。
+                TailHedgeController = GeZi.Core.Support.TailHedgeController.Global,
+                TransferMetrics = new GeZi.DownloadEngine.Diagnostics.TransferMetrics(),
             };
         }
 
         /// <summary>把 bezzad 的 PauseToken 状态映射到服务的 Pause()/Resume()。</summary>
         private static async Task WatchPauseAsync(
-            DownloadService service, PauseToken pause, CancellationToken stop)
+            DownloadService service, PauseToken pause, CancellationToken stop, Action<string> log)
         {
             if (pause == null)
             {
@@ -721,16 +778,51 @@ namespace GeZi.DownloadEngine
             }
 
             bool applied = false;
+            bool memoryHold = false;
+            GeZi.Core.Support.ProcessMemoryGuard.Pressure lastPressure =
+                GeZi.Core.Support.ProcessMemoryGuard.Pressure.Healthy;
+            var guardClock = Stopwatch.StartNew();
+            long lastMemoryCheckMs = -100000;
             try
             {
                 while (!stop.IsCancellationRequested)
                 {
                     bool wantPause = pause.IsPaused;
-                    if (wantPause != applied)
+                    // P0 整机护栏：每秒最多读一次系统内存。只有硬压力才自动暂歇；正常健康内存绝不干预。
+                    // 使用滞回，压力回落到 Healthy 才自动继续；若用户此时本来也按了暂停，仍保持暂停。
+                    if (guardClock.ElapsedMilliseconds - lastMemoryCheckMs >= 1000)
+                    {
+                        lastMemoryCheckMs = guardClock.ElapsedMilliseconds;
+                        var sample = GeZi.Core.Support.ProcessMemoryGuard.Read();
+                        var pressure = GeZi.Core.Support.ProcessMemoryGuard.Evaluate(sample);
+                        bool nextHold = GeZi.Core.Support.ProcessMemoryGuard.NextHold(pressure, memoryHold);
+                        double availMb = sample.AvailablePhysical / 1048576.0;
+                        double privMb = Math.Max(0, sample.ProcessPrivate) / 1048576.0;
+                        if (nextHold != memoryHold)
+                        {
+                            memoryHold = nextHold;
+                            log?.Invoke(memoryHold
+                                ? "[整机护栏] 可用内存 " + availMb.ToString("0") + " MB / GeZi 私有 " + privMb.ToString("0")
+                                  + " MB，硬压力：自动暂歇下载 IO，写队列照常排空，恢复安全余量后自动继续。"
+                                : "[整机护栏] 可用内存/进程占用已恢复安全水平，自动恢复下载。");
+                        }
+                        else if (pressure == GeZi.Core.Support.ProcessMemoryGuard.Pressure.Soft
+                                 && lastPressure != pressure)
+                        {
+                            // 软压力只提示，不降低正常并发。滞回期间每1秒重复命中这里，但lastPressure已Soft，
+                            // 只在刚进入软压力时记一条，不刷屏。
+                            log?.Invoke("[整机护栏] 内存偏紧（可用 " + availMb.ToString("0")
+                                + " MB / GeZi 私有 " + privMb.ToString("0")
+                                + " MB）：软预警，不降低正常下载并发；写队列仍有硬上限保护。");
+                        }
+                        lastPressure = pressure;
+                    }
+                    bool desiredPause = wantPause || memoryHold;
+                    if (desiredPause != applied)
                     {
                         try
                         {
-                            if (wantPause)
+                            if (desiredPause)
                             {
                                 service.Pause();
                             }
@@ -738,7 +830,7 @@ namespace GeZi.DownloadEngine
                             {
                                 service.Resume();
                             }
-                            applied = wantPause;
+                            applied = desiredPause;
                         }
                         catch
                         {

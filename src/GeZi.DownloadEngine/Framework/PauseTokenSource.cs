@@ -6,40 +6,54 @@ namespace GeZi.DownloadEngine.Framework;
 public class PauseTokenSource
 {
     private volatile TaskCompletionSource<bool> tcsPaused;
+    private readonly object _gate = new object();
+    private CancellationTokenSource _pauseIoSource = new CancellationTokenSource();
 
     public PauseToken Token => new PauseToken(this);
     public bool IsPaused => tcsPaused != null;
 
+    /// <summary>
+    /// P0：让在途的读循环也能被暂停立刻打断。每次暂停使用独立的 CTS；
+    /// Resume 后旧 token 保持已取消，下一次暂停换新 token，不会把恢复后的读误取消。
+    /// </summary>
+    public CancellationToken PauseCancellation
+    {
+        get { lock (_gate) return _pauseIoSource.Token; }
+    }
+
     public void Pause()
     {
-        // if (tcsPause == null) tcsPause = new TaskCompletionSource<bool>();
-        Interlocked.CompareExchange(ref tcsPaused, new TaskCompletionSource<bool>(), null);
+        CancellationTokenSource toCancel = null;
+        lock (_gate)
+        {
+            if (tcsPaused == null)
+            {
+                tcsPaused = new TaskCompletionSource<bool>();
+                toCancel = _pauseIoSource;
+                _pauseIoSource = new CancellationTokenSource();
+            }
+        }
+        if (toCancel != null)
+        {
+            try { toCancel.Cancel(); } catch { }
+        }
     }
 
     public void Resume()
     {
-        // we need to do this in a standard compare-exchange loop:
-        // grab the current value, do the compare exchange assuming that value,
-        // and if the value actually changed between the time we grabbed it
-        // and the time we did the compare-exchange, repeat.
-        while (true)
+        TaskCompletionSource<bool> tcs;
+        lock (_gate)
         {
-            var tcs = tcsPaused;
-
-            if (tcs == null)
-                return;
-
-            // if(tcsPaused == tcs) tcsPaused = null;
-            if (Interlocked.CompareExchange(ref tcsPaused, null, tcs) == tcs)
-            {
-                tcs.SetResult(true);
-                return;
-            }
+            tcs = tcsPaused;
+            tcsPaused = null;
         }
+        if (tcs != null) tcs.TrySetResult(true);
     }
 
     internal Task WaitWhilePausedAsync()
     {
-        return tcsPaused?.Task ?? Task.FromResult(true);
+        TaskCompletionSource<bool> tcs;
+        lock (_gate) tcs = tcsPaused;
+        return tcs?.Task ?? Task.FromResult(true);
     }
 }

@@ -103,6 +103,8 @@ namespace GeZi
 
         /// <summary>是否正在走"真退出"流程。关闭事件里靠它放行，避免被再次拦下。</summary>
         private bool _exiting;
+        /// <summary>P0：退出事务期间忽略引擎取消回执对 UI 状态的终态覆盖，保留待续任务清单。</summary>
+        private bool _exitSaving;
 
         /// <summary>托盘气泡只提示一次（首次隐藏时），之后不再打扰。</summary>
         private bool _trayHintShown;

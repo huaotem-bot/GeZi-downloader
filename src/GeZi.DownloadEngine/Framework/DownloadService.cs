@@ -118,6 +118,10 @@ public class DownloadService : AbstractDownloadService
     private long _stallLastBytes = -1;
     private DateTime _stallLastAdvanceUtc = DateTime.UtcNow;
     private bool _stallAbortRequested;
+    private bool _tailTrickleAbortRequested;
+    private DateTime _tailTrickleSinceUtc = DateTime.MinValue;
+    private long _tailTrickleStartBytes;
+    private DateTime _lastBacklogWarnUtc = DateTime.MinValue;
 
     // ---- 慢连接抢占切出来的分片 ----
     // 抢占会「先改原分片 End，再把后半段作为新 Chunk 入队」，但 Package.Chunks 是规划阶段
@@ -298,6 +302,9 @@ public class DownloadService : AbstractDownloadService
             _stallLastBytes = -1;
             _stallLastAdvanceUtc = DateTime.UtcNow;
             _stallAbortRequested = false;
+            _tailTrickleAbortRequested = false;
+            _tailTrickleSinceUtc = DateTime.MinValue;
+            _tailTrickleStartBytes = 0;
             // 准备阶段全程给可见状态：这几步都是网络往返，没有进度事件，
             // 界面会停在上一帧 —— 用户以为卡死了。400ms 后显示，快的话不闪。
             SchedulePhase("正在获取文件信息…");
@@ -518,6 +525,13 @@ public class DownloadService : AbstractDownloadService
             }
             else
             {
+                // P0：取消可能发生在暂停写盘时。最终快照之前先把已接收队列强制写完并刷盘，
+                // 否则快照会只看到更早的 durable 水位；也保证随后关机时内存里的数据没有白收。
+                try
+                {
+                    await (Package?.Storage?.FlushAsync(force: true) ?? Task.FromResult(0)).ConfigureAwait(false);
+                }
+                catch { }
                 // 必须补一次最终快照：周期保存器默认 3 秒一轮，短任务被取消时可能一次都没跑过，
                 // 只停保存器而不落盘 = 取消后完全没有续传信息（实测 24MB / 0.3 秒的下载就命中）。
                 await SaveResumeSnapshotAsync(CancellationToken.None).ConfigureAwait(false);
@@ -531,7 +545,7 @@ public class DownloadService : AbstractDownloadService
             {
                 var stallError = new LinkStalledException(
                     "连续 " + StallAbortMinutes + " 分钟没有任何字节落盘：最后几个分片的请求被服务端反复拒绝，"
-                    + "直链多半已过期。");
+                    + "直链多半已过期。", _tailTrickleAbortRequested);
                 _logger?.LogError(stallError, "本次下载因长期无进展被中止，交由上层重新取链。");
                 throw stallError;
             }
@@ -1283,6 +1297,19 @@ public class DownloadService : AbstractDownloadService
             return null;
         }
 
+        // P0：旧版没有 durable 凭证。其 Position 来自内存收到量，暂停后退出时可能包含
+        // 未真正写入文件的字节；无法从旧文件判断哪些安全，因此保守地把进度归零重下，
+        // 保留分片结构/任务本身和此前的原始文件供诊断。新版快照带 durable 1，不走此分支。
+        if (!state.DurableOnly)
+        {
+            long unverified = state.ReceivedBytes;
+            if (unverified > 0)
+            {
+                foreach (ResumeChunk rc in state.Chunks) rc.Position = 0;
+                _logger?.LogWarning("旧版断点没有 durable 落盘凭证（声称已有 " + unverified
+                    + " 字节）。为避免把未落盘数据当完成，旧进度保守归零重下；任务和分片表保留。新版断点不会再触发此降级。");
+            }
+        }
         return state;
     }
 
@@ -1425,11 +1452,13 @@ public class DownloadService : AbstractDownloadService
                         return;
                     }
 
-                    await SaveResumeSnapshotAsync(token).ConfigureAwait(false);
-
                     // 借这趟周期性心跳顺带看一眼「是不是一个字节都不进了」。
                     // 放在快照之后：此时 Package 一定已建好存储，读字节数是有意义的。
+                    // P0：暂停期间不再反复全量重写断点；退出/取消路径会强制排空并写最终可靠快照。
+                    // 活跃期间仍按原周期保存，但保存的是 durable 水位而不是内存收到水位。
                     CheckStall();
+                    if (IsPaused) continue;
+                    await SaveResumeSnapshotAsync(token).ConfigureAwait(false);
                 }
             });
     }
@@ -1454,6 +1483,7 @@ public class DownloadService : AbstractDownloadService
             {
                 // 恢复后重新起算，不要把暂停的这段时间算进停滞窗口。
                 _stallLastBytes = -1;
+                _tailTrickleSinceUtc = DateTime.MinValue;
                 return;
             }
 
@@ -1463,12 +1493,62 @@ public class DownloadService : AbstractDownloadService
                 return;
             }
 
+            // P0：写队列积压可观测性。每任务缓冲硬上限128MiB；packet约64KiB，
+            // 超过1024包(~64MiB)说明读端正在等磁盘，先给运维预警（不降低健康时并发）。
+            try
+            {
+                var shared = package.Storage as SharedFileStorage;
+                DateTime warnNow = DateTime.UtcNow;
+                if (shared != null && shared.BufferedPacketCount >= 1024
+                    && (warnNow - _lastBacklogWarnUtc).TotalSeconds >= 10)
+                {
+                    _lastBacklogWarnUtc = warnNow;
+                    _logger?.LogWarning("写队列背压：内存待写 packet=" + shared.BufferedPacketCount
+                        + "，已 durable " + shared.DurableBytes + " 字节；读取将按128MiB队列上限自动减速，保护内存。");
+                }
+            }
+            catch { }
+
             long done = package.ReceivedBytesSize;
             if (_stallLastBytes < 0 || done > _stallLastBytes)
             {
                 _stallLastBytes = done;
                 _stallLastAdvanceUtc = DateTime.UtcNow;
-                return;
+            }
+
+            // P0 长尾：零字节6分钟判停滞太晚，而慢速正增长永远不命中。
+            // 若只剩很少字节且连续30秒平均有效推进仍低于128KiB/s，主动取消本次尝试
+            // （断点由 durable 水位保护），交由 Fusion 重取新直链并重启新连接。每次运行最多2次，
+            // 防止全局限速时无限刷新接口。
+            long total = package.TotalFileSize;
+            DateTime nowUtc = DateTime.UtcNow;
+            if (GeZi.Core.Support.TailTricklePolicy.IsTail(total, done))
+            {
+                if (_tailTrickleSinceUtc == DateTime.MinValue || done < _tailTrickleStartBytes)
+                {
+                    _tailTrickleSinceUtc = nowUtc;
+                    _tailTrickleStartBytes = done;
+                }
+                else
+                {
+                    TimeSpan observed = nowUtc - _tailTrickleSinceUtc;
+                    long advanced = done - _tailTrickleStartBytes;
+                    if (GeZi.Core.Support.TailTricklePolicy.ShouldRescue(total, done, observed, advanced))
+                    {
+                        _tailTrickleAbortRequested = true;
+                        _stallAbortRequested = true;
+                        _logger?.LogWarning("慢尾主动换链：" + FmtBps(total - done) + " 剩余，近 "
+                            + Math.Round(observed.TotalSeconds) + " 秒平均仅 "
+                            + FmtBps(advanced / observed.TotalSeconds) + "/s，"
+                            + "停止本次慢滴尝试，保留断点并重新取链/换新连接。");
+                        try { _globalCancellationTokenSource.Cancel(); } catch { }
+                        return;
+                    }
+                }
+            }
+            else
+            {
+                _tailTrickleSinceUtc = DateTime.MinValue;
             }
 
             if ((DateTime.UtcNow - _stallLastAdvanceUtc).TotalMinutes < StallAbortMinutes)
@@ -1663,6 +1743,7 @@ public class DownloadService : AbstractDownloadService
             // 见 ResumeState.SourceKey 的注释：用于识别「同一路径换了另一个源文件」。
             SourceKey = _sourceKeyValue,
             SavedAtUtc = DateTime.UtcNow,
+            DurableOnly = true,
             Chunks = new ResumeChunk[sorted.Length],
         };
 
@@ -1687,6 +1768,7 @@ public class DownloadService : AbstractDownloadService
 
         long rangeLow = Options.RangeLow;
         long flushed = -1;
+        SharedFileStorage sharedStorage = storage as SharedFileStorage;
         if (storage != null && string.Equals(storage.Name, "sequential", StringComparison.Ordinal))
         {
             flushed = storage.Length;
@@ -1716,6 +1798,13 @@ public class DownloadService : AbstractDownloadService
                 {
                     position = allowed;
                 }
+            }
+            else if (sharedStorage != null)
+            {
+                // P0：共写模式下 Position 是“收到入内存”的水位，不等于已经写进文件。
+                // 只记录从 chunk.Start 起连续 durable 的前缀；内存队列、FileStream 用户态缓冲区都不算。
+                long durable = sharedStorage.GetDurablePosition(c.Start, c.End + 1);
+                if (position > durable) position = durable;
             }
 
             if (position > length)
@@ -2852,6 +2941,8 @@ public class DownloadService : AbstractDownloadService
             //    注意用 >= 而不是 >：达到上限后不再请求，避免无意义的重连风暴。
             if (c.SpeedReconnectCount < Options.MaxSpeedReconnects)
             {
+                // P0：外部抢占式换连接也走同一个全局节流预算，不能绕过自省路径的 Governor。
+                if (!SpeedReconnectGovernor.TryAcquire()) continue;
                 c.RequestExternalReconnect();
                 done++;
                 continue;
@@ -3197,6 +3288,10 @@ public class DownloadService : AbstractDownloadService
         //   字节转记到尾片，进度与完成判据永远同源。
         lock (_chunkTableLock)
         {
+            // P0/GZ-002：尾部竞速认领期间不切分；否则竞速赢家区间会和突然缩小的原片重叠。
+            lock (chunk.TailHedgeGate)
+            {
+            if (chunk.TailHedgeClaimed) return false;
             long start = chunk.Start;
             long pos = Interlocked.Read(ref chunk.PositionRaw);
             long curEnd = chunk.End;
@@ -3220,13 +3315,16 @@ public class DownloadService : AbstractDownloadService
             {
                 Id = chunk.Id + "t_" + Guid.NewGuid().ToString("N").Substring(0, 6),
                 MaxTryAgainOnFailover = chunk.MaxTryAgainOnFailover,
-                Timeout = chunk.Timeout
+                Timeout = chunk.Timeout,
+                // P0：派生片继承慢重连次数，不能靠不断切片把每片3次额度洗白成无限重连。
+                SpeedReconnectCount = chunk.SpeedReconnectCount
             };
             tail.Position = carried;   // 尾片继承原片已写进它区间的字节，不多算也不少算
 
             queue.Enqueue(tail);
             _splitChunks[tail.Id] = tail;
             _logger?.LogDebug($"末段补片：分片 {chunk.Id} 切出尾部 {tail.Id}（{tailBytes} 字节，{tailStart}-{curEnd}，转记 {carried} 字节）");
+            }
         }
         return true;
     }
@@ -3252,6 +3350,10 @@ public class DownloadService : AbstractDownloadService
         //   改成锁内读 + ChunkSplitAccounting 对账（原片超额字节转记到尾片）。
         lock (_chunkTableLock)
         {
+            // P0/GZ-002：与末段补片相同，竞速期间禁止缩 End。
+            lock (chunk.TailHedgeGate)
+            {
+            if (chunk.TailHedgeClaimed) return false;
             long start = chunk.Start;
             long pos = Interlocked.Read(ref chunk.PositionRaw);
             long curEnd = chunk.End;
@@ -3273,13 +3375,15 @@ public class DownloadService : AbstractDownloadService
             {
                 Id = chunk.Id + "_" + Guid.NewGuid().ToString("N").Substring(0, 6),
                 MaxTryAgainOnFailover = chunk.MaxTryAgainOnFailover,
-                Timeout = chunk.Timeout
+                Timeout = chunk.Timeout,
+                SpeedReconnectCount = chunk.SpeedReconnectCount
             };
             tail.Position = carried;
 
             queue.Enqueue(tail);
             _splitChunks[tail.Id] = tail;
             _logger?.LogDebug($"抢占分片 {chunk.Id}：在 {mid} 处切开，尾部 {tail.Id}（{curEnd - mid} 字节，转记 {carried} 字节）");
+            }
         }
         return true;
     }
@@ -3292,7 +3396,8 @@ public class DownloadService : AbstractDownloadService
     private async Task<Chunk> DownloadChunkNoSemaphore(Chunk chunk, Request request, PauseToken pause,
         CancellationTokenSource cancellationTokenSource)
     {
-        ChunkDownloader chunkDownloader = new ChunkDownloader(chunk, Options, Package.Storage, _logger, Options.Transport);
+        ChunkDownloader chunkDownloader = new ChunkDownloader(chunk, Options, Package.Storage, _logger, Options.Transport,
+            null, null, Options.TailHedgeController, Package.TotalFileSize);
         chunkDownloader.DownloadProgressChanged += OnChunkDownloadProgressChanged;
 
         cancellationTokenSource.Token.ThrowIfCancellationRequested();
@@ -3317,7 +3422,8 @@ public class DownloadService : AbstractDownloadService
 
     private async Task<Chunk> DownloadChunk(Chunk chunk, Request request, PauseToken pause, CancellationTokenSource cancellationTokenSource)
     {
-        ChunkDownloader chunkDownloader = new ChunkDownloader(chunk, Options, Package.Storage, _logger, Options.Transport);
+        ChunkDownloader chunkDownloader = new ChunkDownloader(chunk, Options, Package.Storage, _logger, Options.Transport,
+            null, null, Options.TailHedgeController, Package.TotalFileSize);
         chunkDownloader.DownloadProgressChanged += OnChunkDownloadProgressChanged;
         await _parallelSemaphore.WaitAsync(cancellationTokenSource.Token).ConfigureAwait(false);
         try

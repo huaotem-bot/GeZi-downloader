@@ -21,6 +21,8 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using Microsoft.Win32;
 using GeZi.Core.Api;
 using GeZi.Core.Models;
@@ -45,7 +47,8 @@ namespace GeZi.Services
         /// <param name="runtimeLog">运行日志文本（UI 的日志框内容即可）。</param>
         /// <param name="extraInfo">额外的键值信息（设置摘要等），调用方负责脱敏。</param>
         public static string Create(string outZipPath, string appName, string appVersion,
-            string runtimeLog = null, IEnumerable<KeyValuePair<string, string>> extraInfo = null)
+            string runtimeLog = null, IEnumerable<KeyValuePair<string, string>> extraInfo = null,
+            DiagnosticsSummary summary = null)
         {
             if (string.IsNullOrWhiteSpace(outZipPath))
                 throw new ArgumentException("诊断包输出路径为空。", nameof(outZipPath));
@@ -64,6 +67,11 @@ namespace GeZi.Services
                 {
                     WriteText(zip, "info.txt", BuildInfo(appName, appVersion, extraInfo));
                     WriteText(zip, "runtime.log", string.IsNullOrEmpty(runtimeLog) ? "(无运行日志)" : runtimeLog);
+                    WriteJson(zip, "summary.json", summary ?? new DiagnosticsSummary
+                    {
+                        Schema = "gezi.diagnostics.v1",
+                        GeneratedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+                    });
                     WriteText(zip, "README.txt",
                         "GeZi 诊断包" + Environment.NewLine +
                         "本包包含：环境信息、设置摘要、运行日志。" + Environment.NewLine +
@@ -89,6 +97,16 @@ namespace GeZi.Services
             using (var w = new StreamWriter(s, new UTF8Encoding(false)))
             {
                 w.Write(content ?? "");
+            }
+        }
+
+        private static void WriteJson(ZipArchive zip, string entryName, object value)
+        {
+            var entry = zip.CreateEntry(entryName, CompressionLevel.Optimal);
+            using (Stream s = entry.Open())
+            {
+                var serializer = new DataContractJsonSerializer(value.GetType());
+                serializer.WriteObject(s, value);
             }
         }
 
@@ -157,5 +175,72 @@ namespace GeZi.Services
                 return false;
             }
         }
+    }
+
+    /// <summary>P0/GZ-001：诊断包里的机器可读摘要。只含计数/时间，不含直链、Cookie、路径。</summary>
+    [DataContract]
+    public sealed class DiagnosticsSummary
+    {
+        [DataMember(Name = "schema", Order = 1)] public string Schema { get; set; }
+        [DataMember(Name = "generatedUtc", Order = 2)] public string GeneratedUtc { get; set; }
+        [DataMember(Name = "memory", Order = 3)] public DiagnosticsMemory Memory { get; set; }
+        [DataMember(Name = "tasks", Order = 4)] public List<DiagnosticsTask> Tasks { get; set; }
+        [DataMember(Name = "totals", Order = 5)] public DiagnosticsTotals Totals { get; set; }
+    }
+
+    [DataContract]
+    public sealed class DiagnosticsMemory
+    {
+        [DataMember(Name = "availableMb", Order = 1)] public long AvailableMb { get; set; }
+        [DataMember(Name = "totalMb", Order = 2)] public long TotalMb { get; set; }
+        [DataMember(Name = "geziPrivateMb", Order = 3)] public long GeziPrivateMb { get; set; }
+        [DataMember(Name = "pressure", Order = 4)] public string Pressure { get; set; }
+    }
+
+    [DataContract]
+    public sealed class DiagnosticsTask
+    {
+        [DataMember(Name = "name", Order = 1)] public string Name { get; set; }
+        [DataMember(Name = "speedBps", Order = 2)] public double SpeedBps { get; set; }
+        [DataMember(Name = "activeConnections", Order = 3)] public int ActiveConnections { get; set; }
+        [DataMember(Name = "workerCount", Order = 4)] public int WorkerCount { get; set; }
+        [DataMember(Name = "doneBytes", Order = 5)] public long DoneBytes { get; set; }
+        [DataMember(Name = "durableBytes", Order = 6)] public long DurableBytes { get; set; }
+        [DataMember(Name = "receivedButNotDurableBytes", Order = 7)] public long ReceivedButNotDurableBytes { get; set; }
+        [DataMember(Name = "bufferedWritePackets", Order = 8)] public int BufferedWritePackets { get; set; }
+        [DataMember(Name = "totalBytes", Order = 9)] public long TotalBytes { get; set; }
+        [DataMember(Name = "opened", Order = 10)] public long Opened { get; set; }
+        [DataMember(Name = "headersOk", Order = 11)] public long HeadersOk { get; set; }
+        [DataMember(Name = "openFailed", Order = 12)] public long OpenFailed { get; set; }
+        [DataMember(Name = "httpError", Order = 13)] public long HttpError { get; set; }
+        [DataMember(Name = "ttfbSamples", Order = 14)] public long TtfbSamples { get; set; }
+        [DataMember(Name = "ttfbAverageMs", Order = 15)] public double TtfbAverageMs { get; set; }
+        [DataMember(Name = "ttfbMinMs", Order = 16)] public long TtfbMinMs { get; set; }
+        [DataMember(Name = "ttfbMaxMs", Order = 17)] public long TtfbMaxMs { get; set; }
+        [DataMember(Name = "ttfbBuckets", Order = 18)] public List<long> TtfbBuckets { get; set; }
+        [DataMember(Name = "retryReadTimeout", Order = 19)] public long RetryReadTimeout { get; set; }
+        [DataMember(Name = "retryTransportClosed", Order = 20)] public long RetryTransportClosed { get; set; }
+        [DataMember(Name = "retryTransportError", Order = 21)] public long RetryTransportError { get; set; }
+        [DataMember(Name = "retryRangeIgnored", Order = 22)] public long RetryRangeIgnored { get; set; }
+        [DataMember(Name = "retrySlowReconnect", Order = 23)] public long RetrySlowReconnect { get; set; }
+        [DataMember(Name = "retryLinkStalled", Order = 24)] public long RetryLinkStalled { get; set; }
+        [DataMember(Name = "hedgeSessions", Order = 25)] public long HedgeSessions { get; set; }
+        [DataMember(Name = "hedgeWins", Order = 26)] public long HedgeWins { get; set; }
+        [DataMember(Name = "hedgeFailed", Order = 27)] public long HedgeFailed { get; set; }
+        [DataMember(Name = "hedgeRepeatedBytes", Order = 28)] public long HedgeRepeatedBytes { get; set; }
+    }
+
+    [DataContract]
+    public sealed class DiagnosticsTotals
+    {
+        [DataMember(Name = "tasks", Order = 1)] public int Tasks { get; set; }
+        [DataMember(Name = "speedBps", Order = 2)] public double SpeedBps { get; set; }
+        [DataMember(Name = "activeConnections", Order = 3)] public int ActiveConnections { get; set; }
+        [DataMember(Name = "durableBytes", Order = 4)] public long DurableBytes { get; set; }
+        [DataMember(Name = "receivedButNotDurableBytes", Order = 5)] public long ReceivedButNotDurableBytes { get; set; }
+        [DataMember(Name = "bufferedWritePackets", Order = 6)] public int BufferedWritePackets { get; set; }
+        [DataMember(Name = "hedgeSessions", Order = 7)] public long HedgeSessions { get; set; }
+        [DataMember(Name = "hedgeWins", Order = 8)] public long HedgeWins { get; set; }
+        [DataMember(Name = "retries", Order = 9)] public long Retries { get; set; }
     }
 }

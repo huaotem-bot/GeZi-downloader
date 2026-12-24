@@ -60,6 +60,12 @@ public sealed class SharedFileStorage : IChunkStorage
     /// </summary>
     public Task FlushAsync(bool force = false) => _inner.FlushAsync(force);
 
+    /// <summary>P0：已成功写入并 Flush 到 OS 的连续前缀，快照只能使用它而非内存 Position。</summary>
+    public long GetDurablePosition(long start, long endExclusive)
+        => _inner.GetDurablePosition(start, endExclusive);
+    public long DurableBytes => _inner.DurableBytes;
+    public int BufferedPacketCount => _inner.BufferedPacketCount;
+
     /// <summary>
     /// 暂停/恢复写盘队列。共写模式下 worker 停了，Watcher 线程仍会继续把
     /// 队列里积压的数据（最多一个写合并窗口）写进磁盘 —— 用户看到的就是

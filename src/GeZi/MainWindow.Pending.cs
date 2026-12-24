@@ -451,6 +451,9 @@ namespace GeZi
                         // 与单个暂停同理：先置标志再改状态，否则进度上报会把 Paused 覆盖掉
                         t.PauseRequested = true;
                         t.State = JobState.Paused;
+                        // P0：整批暂停也必须像单任务 PauseTask 一样立刻归零，不能让小窗继续显示旧速度。
+                        t.Speed = 0;
+                        t.DisplaySpeed = 0;
                     }
                 }
             }

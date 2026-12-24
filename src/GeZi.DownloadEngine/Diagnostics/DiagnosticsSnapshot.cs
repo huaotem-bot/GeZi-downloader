@@ -16,6 +16,7 @@
 // 所以单独成文件，不再挂在任何引擎类上。
 
 using System;
+using GeZi.DownloadEngine.Diagnostics;
 
 namespace GeZi.DownloadEngine
 {
@@ -56,6 +57,12 @@ namespace GeZi.DownloadEngine
         public int PartsTotal { get; set; }
         /// <summary>累计已写的字节数。</summary>
         public long DoneBytes { get; set; }
+        /// <summary>P0：已经成功 Flush 到 OS、可作为断点恢复的真实字节数。</summary>
+        public long DurableDoneBytes { get; set; }
+        /// <summary>P0：已从网络收到但仍在内存写队列、尚未落盘的字节估计（收到-已持久化）。</summary>
+        public long ReceivedButNotDurableBytes { get; set; }
+        /// <summary>P0：当前内存写队列 packet 数；接近队列内存上限时说明磁盘背压。</summary>
+        public int BufferedWritePackets { get; set; }
         /// <summary>文件总大小（0 = 未知）。</summary>
         public long TotalBytes { get; set; }
         /// <summary>累计抢占次数（慢连接被掐掉的次数）。</summary>
@@ -68,6 +75,8 @@ namespace GeZi.DownloadEngine
         public string PeerIps { get; set; }
         /// <summary>是否已判定为停滞。</summary>
         public bool Stalled { get; set; }
+        /// <summary>P0/GZ-001：本任务的连接首包耗时直方图、失败/重试分类与尾部竞速计数。</summary>
+        public TransferMetricsSnapshot Transfer { get; set; }
         /// <summary>快照时间。</summary>
         public DateTime Timestamp { get; set; }
     }

@@ -8,11 +8,31 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using GeZi.Core.Support;
+using GeZi.DownloadEngine.Diagnostics;
 using GeZi.DownloadEngine.Validation;
 using GeZi.DownloadEngine.Transport;
 using GeZi.DownloadEngine.Storage;
 
 namespace GeZi.DownloadEngine.Framework;
+
+/// <summary>P0：暂停主动打断在途读取后用于让 worker 停在暂停闸门，而不是升级为重试/失败。</summary>
+internal sealed class PauseInterruptException : Exception
+{
+    public PauseInterruptException() : base("下载已暂停，在途连接已断开") { }
+}
+
+/// <summary>P0/GZ-002：尾部连接被判定为慢尾，放弃这条流，改由独立完整候选竞速。</summary>
+internal sealed class TailHedgeSignalException : Exception
+{
+    public TailHedgeSignalException() : base("分片进入慢尾，转入多路尾部竞速") { }
+}
+
+/// <summary>尾部竞速未开始或全部候选失败，回到普通 Range 下载；不消耗出错重试预算。</summary>
+internal sealed class TailHedgeRestartException : Exception
+{
+    public TailHedgeRestartException(string message) : base(message) { }
+}
 
 internal class ChunkDownloader
 {
@@ -21,6 +41,10 @@ internal class ChunkDownloader
     private readonly int _timeoutIncrement = 10;
     private ThrottledStream _sourceStream;
     private IChunkStorage _storage;
+    private const int MaxConsecutiveReadTimeouts = 16;
+    private const int MaxConsecutiveTransportFailures = 32;
+    private int _consecutiveReadTimeouts;
+    private int _consecutiveTransportFailures;
     internal Chunk Chunk { get; set; }
 
     public event EventHandler<DownloadProgressChangedEventArgs> DownloadProgressChanged;
@@ -28,10 +52,15 @@ internal class ChunkDownloader
     private readonly IChunkTransport _transport;
     private readonly IContentValidator _validator;
     private readonly string _validatorValue;
+    private readonly TailHedgeController _tailHedge;
+    private readonly long _expectedResourceBytes;
+    private bool _tailHedgeDisabled;
+    private long _tailHedgeBaselineBps;
 
     public ChunkDownloader(Chunk chunk, DownloadConfiguration config, IChunkStorage storage,
         ILogger logger = null, IChunkTransport transport = null,
-        IContentValidator validator = null, string validatorValue = null)
+        IContentValidator validator = null, string validatorValue = null,
+        TailHedgeController tailHedge = null, long expectedResourceBytes = -1)
     {
         Chunk = chunk;
         _configuration = config;
@@ -40,6 +69,8 @@ internal class ChunkDownloader
         _transport = transport ?? config?.Transport ?? HttpChunkTransport.Instance;
         _validator = validator ?? config?.Validator ?? IfRangeValidator.Instance;
         _validatorValue = validatorValue ?? "";
+        _tailHedge = tailHedge;
+        _expectedResourceBytes = expectedResourceBytes;
         _configuration.PropertyChanged += ConfigurationPropertyChanged;
     }
 
@@ -55,11 +86,32 @@ internal class ChunkDownloader
 
     public async Task<Chunk> Download(Request downloadRequest, PauseToken pause, CancellationToken cancelToken)
     {
+        // P0：重试/换连接的递归入口也必须尊重暂停，不能暂停期间继续退避后重开 socket。
+        await pause.WaitWhilePausedAsync().ConfigureAwait(false);
+        cancelToken.ThrowIfCancellationRequested();
         try
         {
             _logger?.LogDebug($"开始下载分片 {Chunk.Id}");
             await DownloadChunk(downloadRequest, pause, cancelToken).ConfigureAwait(false);
             return Chunk;
+        }
+        catch (PauseInterruptException)
+        {
+            // P0：暂停会主动关闭正在读的流。等用户显式恢复后，沿当前已收位置重新建立 Range。
+            // Chunk.Position 未被推进，不丢已收字节、不消耗 FailoverCount、不把它当错误重试。
+            await pause.WaitWhilePausedAsync().ConfigureAwait(false);
+            cancelToken.ThrowIfCancellationRequested();
+            return await Download(downloadRequest, pause, cancelToken).ConfigureAwait(false);
+        }
+        catch (TailHedgeRestartException hedgeRestart)
+        {
+            // P0/GZ-002：竞速没有产生可用赢家（或共享预算暂满）。Position 没动、输家都已收尾，
+            // 立即退回普通 Range。此路径不是连接错误，不吃 FailoverCount / 指数退避。
+            _logger?.LogWarning($"分片 {Chunk.Id} {hedgeRestart.Message}，立即恢复普通 Range 续读（不消耗重试预算）");
+            cancelToken.ThrowIfCancellationRequested();
+            await pause.WaitWhilePausedAsync().ConfigureAwait(false);
+            cancelToken.ThrowIfCancellationRequested();
+            return await Download(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
         catch (FatalChunkException)
         {
@@ -80,6 +132,7 @@ internal class ChunkDownloader
             _logger?.LogWarning(
                 $"分片 {Chunk.Id} 服务端忽略了 Range（第 {ignored.Occurrence} 次，仍在容忍范围内），"
                 + "本次按普通失败重试，不判定下载失败");
+            _configuration.TransferMetrics?.RecordRetry("range_ignored");
             return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
         catch (SlowReconnectException slow)
@@ -103,6 +156,7 @@ internal class ChunkDownloader
             _logger?.LogWarning(
                 $"分片 {Chunk.Id} 慢连接换连接（零退避），已下 {Chunk.Position}/{Chunk.Length}，"
                 + $"剩余 {Chunk.EmptyLength}，实测 {slow.MeasuredBps:F0} B/s");
+            _configuration.TransferMetrics?.RecordRetry("slow_reconnect");
             return await Download(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
         // 🚨🚨 2026-11-07 修「主动暂停/删除却刷几十条 [critical] 分片 N 发生致命错误」：
@@ -115,24 +169,68 @@ internal class ChunkDownloader
         {
             throw;
         }
+        catch (Exception) when (!cancelToken.IsCancellationRequested && pause.IsPaused)
+        {
+            // P0：HttpWebRequest / HttpChunkTransport 在流被主动关闭时可能抛 IOException、WebException
+            // 或 ObjectDisposedException。只要此刻是用户暂停（不是任务取消），一律按暂停闸门处理：
+            // 不扣重试预算、不记错误，恢复后从持久化的 Position 重新建立 Range。
+            await pause.WaitWhilePausedAsync().ConfigureAwait(false);
+            cancelToken.ThrowIfCancellationRequested();
+            return await Download(downloadRequest, pause, cancelToken).ConfigureAwait(false);
+        }
         catch (TaskCanceledException error) // when stream reader timeout occurred 
         {
             // 取消和「读超时」抛的是同一种异常，必须分开：
             // 以前不判 cancelToken，用户点暂停/取消时这一片会被当成超时去重试
             // （还要吃 150ms~5s 的指数退避 + 重新握手），表现就是「点了取消还在跑」。
             if (cancelToken.IsCancellationRequested) throw;
-            _logger?.LogError(error, $"分片 {Chunk.Id} 读取超时，准备重试");
+            _consecutiveReadTimeouts++;
+            if (_consecutiveReadTimeouts >= MaxConsecutiveReadTimeouts)
+            {
+                // P0：超时重试原来没有终点（MaxTryAgainOnFailover默认int.MaxValue，
+                // 而此分支又不检查它），只能等6分钟零字节看门狗或永远慢滴。
+                // 现在达到预算后转入“停滞/换链”自愈：保留断点，不炸掉任务。
+                string budgetMsg = $"分片 {Chunk.Id} 连续 {_consecutiveReadTimeouts} 次读取超时，放弃本次连接/直链并保留断点";
+                _logger?.LogWarning(budgetMsg);
+                _configuration.TransferMetrics?.RecordRetry("link_stalled");
+                throw new LinkStalledException(budgetMsg);
+            }
+            _configuration.TransferMetrics?.RecordRetry("read_timeout");
+            if (!error.Data.Contains("GeZiLogged")) _logger?.LogError(error, $"分片 {Chunk.Id} 读取超时，准备重试");
+            error.Data["GeZiLogged"] = true;
+            // P0：原路径不递增 FailoverCount，ContinueWithDelay 永远按初始150ms重试；
+            // 递增它但不受 int.MaxValue 上限约束（次数已由 MaxConsecutiveReadTimeouts 管），
+            // 让延迟按既有 150ms→300→…→5s 指数退避，降低每秒重连风暴。
+            Chunk.CanTryAgainOnFailover();
             return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
         catch (ObjectDisposedException error) // when stream reader cancel/timeout occurred 
         {
             // 同上：取消时 cancelToken 注册的 stream.Close 也会抛这个。
             if (cancelToken.IsCancellationRequested) throw;
-            _logger?.LogError(error, $"分片 {Chunk.Id} 连接被关闭，准备重试");
+            _consecutiveTransportFailures++;
+            if (_consecutiveTransportFailures >= MaxConsecutiveTransportFailures)
+            {
+                string budgetMsg = $"分片 {Chunk.Id} 连续 {_consecutiveTransportFailures} 次连接被关闭，放弃本次连接/直链并保留断点";
+                _logger?.LogWarning(budgetMsg);
+                _configuration.TransferMetrics?.RecordRetry("link_stalled");
+                throw new LinkStalledException(budgetMsg);
+            }
+            _configuration.TransferMetrics?.RecordRetry("transport_closed");
+            if (!error.Data.Contains("GeZiLogged")) _logger?.LogError(error, $"分片 {Chunk.Id} 连接被关闭，准备重试");
+            error.Data["GeZiLogged"] = true;
+            Chunk.CanTryAgainOnFailover();
             return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
         catch (Exception error) when (Chunk.CanTryAgainOnFailover() && error.IsMomentumError())
         {
+            _consecutiveTransportFailures++;
+            if (_consecutiveTransportFailures >= MaxConsecutiveTransportFailures)
+            {
+                _configuration.TransferMetrics?.RecordRetry("link_stalled");
+                throw new LinkStalledException($"分片 {Chunk.Id} 连续传输失败 {_consecutiveTransportFailures} 次，保留断点并更换直链");
+            }
+            _configuration.TransferMetrics?.RecordRetry("transport_error");
             _logger?.LogError(error, $"分片 {Chunk.Id} 下载出错，准备重试");
             return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
@@ -150,6 +248,13 @@ internal class ChunkDownloader
         // 磁盘写失败会由落盘层自己抛，不会在这里出现。
         catch (Exception error) when (Chunk.CanTryAgainOnFailover() && IsNetworkReadError(error))
         {
+            _consecutiveTransportFailures++;
+            if (_consecutiveTransportFailures >= MaxConsecutiveTransportFailures)
+            {
+                _configuration.TransferMetrics?.RecordRetry("link_stalled");
+                throw new LinkStalledException($"分片 {Chunk.Id} 连续网络读取失败 {_consecutiveTransportFailures} 次，保留断点并更换直链");
+            }
+            _configuration.TransferMetrics?.RecordRetry("transport_error");
             _logger?.LogError(error, $"分片 {Chunk.Id} 传输连接中断，准备重试");
             return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
@@ -169,6 +274,8 @@ internal class ChunkDownloader
     private async Task<Chunk> ContinueWithDelay(Request request, PauseToken pause, CancellationToken cancelToken)
     {
         _logger?.LogDebug($"分片 {Chunk.Id} 进入退避重试");
+        await pause.WaitWhilePausedAsync().ConfigureAwait(false);
+        cancelToken.ThrowIfCancellationRequested();
         await request.ThrowIfIsNotSupportDownloadInRange().ConfigureAwait(false);
 
         // 🚨 重试间隔必须是指数退避，不能直接等 Chunk.Timeout（2026-10-24 实测）。
@@ -197,6 +304,10 @@ internal class ChunkDownloader
         // 退避期间仍然响应取消，避免卡在等待里退不出去
         await Task.Delay((int)delay, cancelToken).ConfigureAwait(false);
 
+        // P0：延迟期间若用户刚暂停，等暂停解除后才允许再次打开连接。
+        await pause.WaitWhilePausedAsync().ConfigureAwait(false);
+        cancelToken.ThrowIfCancellationRequested();
+
         // 读超时继续放大，减少「正常但慢」的连接被误判为超时
         Chunk.Timeout += _timeoutIncrement;
         // re-request and continue downloading
@@ -212,7 +323,7 @@ internal class ChunkDownloader
             // 取流走 IChunkTransport：默认 SChannel（HttpWebRequest），
             // UC 换成 OpenSSL —— 它的 CDN 会按 TLS ClientHello 指纹拒绝 SChannel。
             ChunkRequest chunkRequest = BuildChunkRequest(downloadRequest);
-            using (ChunkResponse response = await _transport.OpenAsync(chunkRequest, cancelToken).ConfigureAwait(false))
+            using (ChunkResponse response = await OpenTimedAsync(chunkRequest, cancelToken).ConfigureAwait(false))
             {
                 if (response.StatusCode == 200 || response.StatusCode == 206 ||
                     response.StatusCode == 201 || response.StatusCode == 202 ||
@@ -260,7 +371,15 @@ internal class ChunkDownloader
                     {
                         using (_sourceStream = new ThrottledStream(response.Stream, _configuration.MaximumSpeedPerChunk))
                         {
-                            await ReadStream(_sourceStream, pauseToken, cancelToken).ConfigureAwait(false);
+                            try
+                            {
+                                await ReadStream(_sourceStream, pauseToken, cancelToken).ConfigureAwait(false);
+                            }
+                            catch (TailHedgeSignalException)
+                            {
+                                // ReadStream 已因慢尾关闭原流。它没有推进 Position；竞速完整且唯一地提交剩余区间。
+                                await DownloadTailHedgeAsync(downloadRequest, pauseToken, cancelToken).ConfigureAwait(false);
+                            }
                         }
                     }
                 }
@@ -331,6 +450,106 @@ internal class ChunkDownloader
         return chunkRequest;
     }
 
+    private static long HedgeNowMs()
+    {
+        return (long)(System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+    }
+
+    /// <summary>
+    /// P0/GZ-002：把慢尾的剩余区间作为一份不可分割的认领，先用若干独立 Range 连接在私有缓冲中竞速；
+    /// 第一个完整且校验通过的候选获胜，取消并等输家退出后才把这一份字节唯一地写进存储。
+    /// 输家数据绝不触碰共享文件，因此不存在多个 writer 写同一偏移，也不会污染 durable 水位。
+    /// </summary>
+    private async Task DownloadTailHedgeAsync(Request downloadRequest, PauseToken pause, CancellationToken cancel)
+    {
+        if (_tailHedge == null || _tailHedgeDisabled)
+            throw new TailHedgeRestartException("尾部竞速当前未启用");
+        cancel.ThrowIfCancellationRequested();
+        if (pause.IsPaused) throw new PauseInterruptException();
+
+        long absoluteStart;
+        long claimedEnd;
+        if (!Chunk.TryBeginTailHedge(out absoluteStart, out claimedEnd))
+            throw new TailHedgeRestartException("分片已被切分或认领，放弃重复竞速");
+
+        TailHedgeLease lease = null;
+        try
+        {
+            long oldPosition = Interlocked.Read(ref Chunk.PositionRaw);
+            long lengthLong = claimedEnd - absoluteStart + 1;
+            if (lengthLong <= 0 || lengthLong > int.MaxValue)
+                throw new TailHedgeRestartException("尾部区间长度非法");
+            int length = (int)lengthLong;
+            lease = _tailHedge.TryReserve(lengthLong, HedgeNowMs());
+            if (lease == null)
+            {
+                // 不在预算/冷却闸门外排队：本分片回普通 Range，把额度留给其他真正慢的尾片。
+                _tailHedgeDisabled = true;
+                throw new TailHedgeRestartException("尾部竞速内存/会话预算暂满或正在自适应冷却");
+            }
+            cancel.ThrowIfCancellationRequested();
+            if (pause.IsPaused) throw new PauseInterruptException();
+
+            ChunkRequest template = BuildChunkRequest(downloadRequest);
+            template.Start = absoluteStart;
+            template.End = claimedEnd;
+            long baselineBps = Interlocked.Read(ref _tailHedgeBaselineBps);
+            _logger?.LogWarning(
+                $"分片 {Chunk.Id} 慢尾主动竞速：剩余 {length} 字节，最多 {lease.MaxCandidates} 个独立 Range 候选，"
+                + $"首候补延迟 {lease.InitialDelayMs} ms（主连接最近有效速度 {baselineBps} B/s）");
+
+            TailHedgeFetchResult fetched = await TailHedgeFetcher.FetchAsync(
+                _transport, _validator, _validatorValue, template,
+                absoluteStart, claimedEnd, _expectedResourceBytes, lease, pause, cancel,
+                _configuration.TransferMetrics).ConfigureAwait(false);
+
+            cancel.ThrowIfCancellationRequested();
+            if (pause.IsPaused) throw new PauseInterruptException();
+            if (fetched == null || fetched.Data == null || fetched.Data.Length != length)
+            {
+                long failedElapsed = fetched != null ? fetched.ElapsedMs : 0;
+                long failedTotal = fetched != null ? fetched.TotalFetchedBytes : 0;
+                _tailHedge.Report(lease, false, -1, failedElapsed, baselineBps, failedTotal, 0, HedgeNowMs());
+                _configuration.TransferMetrics?.RecordHedge(false, false, failedTotal);
+                _tailHedgeDisabled = true;
+                throw new TailHedgeRestartException(
+                    $"全部尾部候选均未返回完整校验数据（启动 {fetched?.CandidatesStarted ?? 0}，失败 {fetched?.CandidatesFailed ?? 0}，中止 {fetched?.CandidatesAborted ?? 0}）");
+            }
+
+            // 到这一刻才提交：赢家数据已经完整在私有数组里，写入仍走唯一共享写队列（有界背压），
+            // Position 只推进这一次。durable 快照继续由存储层实际 Flush 区间裁剪，不把入队当已落盘。
+            await _storage.WriteAsync(absoluteStart, fetched.Data, length).ConfigureAwait(false);
+            long newPosition = oldPosition + length;
+            if (!Chunk.CommitTailHedgePosition(oldPosition, newPosition))
+                throw new InvalidOperationException("尾部竞速提交时 Position 已变化，拒绝覆盖可能被切分的区间");
+
+            _tailHedge.Report(lease, true, fetched.WinnerCandidate, fetched.ElapsedMs,
+                baselineBps, fetched.TotalFetchedBytes, fetched.WinnerBytes, HedgeNowMs());
+            _configuration.TransferMetrics?.RecordHedge(true, fetched.WinnerCandidate > 0,
+                Math.Max(0, fetched.TotalFetchedBytes - fetched.WinnerBytes));
+            double effectiveBps = fetched.ElapsedMs > 0
+                ? fetched.WinnerBytes * 1000.0 / fetched.ElapsedMs : 0;
+            _logger?.LogWarning(
+                $"尾部对冲成功：分片 {Chunk.Id} 由候选 #{fetched.WinnerCandidate} 在 {fetched.ElapsedMs} ms 内完成 "
+                + $"{fetched.WinnerBytes} 字节（有效 {effectiveBps:F0} B/s），本轮共取 {fetched.TotalFetchedBytes} 字节，"
+                + $"取消 {fetched.CandidatesAborted} 路，重复 {Math.Max(0, fetched.TotalFetchedBytes - fetched.WinnerBytes)} 字节；"
+                + _tailHedge.Describe(HedgeNowMs()));
+
+            OnDownloadProgressChanged(new DownloadProgressChangedEventArgs(Chunk.Id)
+            {
+                TotalBytesToReceive = Chunk.Length,
+                ReceivedBytesSize = newPosition,
+                ProgressedByteSize = length,
+                ReceivedBytes = fetched.Data,
+            });
+        }
+        finally
+        {
+            try { if (lease != null) lease.Release(); } catch { }
+            try { Chunk.ReleaseTailHedgeClaim(); } catch { }
+        }
+    }
+
     internal async Task ReadStream(Stream stream, PauseToken pauseToken, CancellationToken cancelToken)
     {
         int readSize = 1;
@@ -358,6 +577,63 @@ internal class ChunkDownloader
         long speedWindowStartTicks = DateTime.UtcNow.Ticks;
         long speedWindowBytes = 0;
 
+        // P0/GZ-002 慢尾观察器：不改普通读循环。只有剩余区间进入 8 MiB 小尾、且最近 600 ms
+        // 的有效速率仍低于触发线时才打断当前流并进入完整候选竞速。暂停/取消立即废弃观察。
+        var tailWakeCts = new CancellationTokenSource();
+        int tailHedgeRequested = 0;
+        Task tailWatchTask = null;
+        if (_tailHedge != null && !_tailHedgeDisabled)
+        {
+            tailWatchTask = Task.Run(async () =>
+            {
+                bool armed = false;
+                long windowStartTicks = 0;
+                long lastPosition = 0;
+                long windowBytes = 0;
+                try
+                {
+                    while (!tailWakeCts.IsCancellationRequested && !cancelToken.IsCancellationRequested)
+                    {
+                        await Task.Delay(100, tailWakeCts.Token).ConfigureAwait(false);
+                        if (pauseToken.IsPaused) { armed = false; continue; }
+                        long pos = Interlocked.Read(ref Chunk.PositionRaw);
+                        long remaining = Chunk.Length - pos;
+                        if (remaining <= 0 || remaining > TailHedgePolicy.MaxRemainingBytes)
+                        {
+                            armed = false;
+                            continue;
+                        }
+                        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                        if (!armed || pos < lastPosition)
+                        {
+                            armed = true;
+                            windowStartTicks = nowTicks;
+                            lastPosition = pos;
+                            windowBytes = 0;
+                            continue;
+                        }
+                        windowBytes += pos - lastPosition;
+                        lastPosition = pos;
+                        double elapsedMs = (nowTicks - windowStartTicks) * 1000.0
+                                           / System.Diagnostics.Stopwatch.Frequency;
+                        if (elapsedMs < TailHedgePolicy.ObserveWindowMs) continue;
+                        double bps = windowBytes * 1000.0 / elapsedMs;
+                        Interlocked.Exchange(ref _tailHedgeBaselineBps, (long)Math.Max(0, bps));
+                        if (bps < TailHedgePolicy.TriggerBps)
+                        {
+                            Interlocked.Exchange(ref tailHedgeRequested, 1);
+                            try { tailWakeCts.Cancel(); } catch { }
+                            return;
+                        }
+                        windowStartTicks = nowTicks;
+                        windowBytes = 0;
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { _logger?.LogDebug("慢尾观察器退出：" + ex.Message); }
+            });
+        }
+
         try
         {
             // close stream on cancellation because, it's not work on .Net Framework
@@ -366,6 +642,7 @@ internal class ChunkDownloader
             {
                 cancelToken.ThrowIfCancellationRequested();
                 await pauseToken.WaitWhilePausedAsync().ConfigureAwait(false);
+                if (Volatile.Read(ref tailHedgeRequested) != 0) throw new TailHedgeSignalException();
 
                 // 🚨🚨 2026-11-05 新增：检查「外部请求换连接」。
                 //
@@ -401,7 +678,8 @@ internal class ChunkDownloader
                     // 剩余区间会由 PreemptRound 的**切片**分支摊给别的 worker。
                 }
                 byte[] buffer = new byte[_configuration.BufferBlockSize];
-                using var innerCts = CancellationTokenSource.CreateLinkedTokenSource(cancelToken);
+                using var innerCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancelToken, pauseToken.PauseCancellation, tailWakeCts.Token);
                 innerToken = innerCts.Token;
                 innerCts.CancelAfter(Chunk.Timeout);
                 using (innerToken.Value.Register(stream.Close))
@@ -413,6 +691,8 @@ internal class ChunkDownloader
                 readSize = (int)Math.Min(Chunk.EmptyLength, readSize);
                 if (readSize > 0)
                 {
+                    _consecutiveReadTimeouts = 0;
+                    _consecutiveTransportFailures = 0;
                     await _storage.WriteAsync(Chunk.Start + Chunk.Position - _configuration.RangeLow, buffer, readSize).ConfigureAwait(false);
                     Chunk.Position += readSize;
 
@@ -515,17 +795,41 @@ internal class ChunkDownloader
                 }
             }
         }
+        catch (Exception) when (Volatile.Read(ref tailHedgeRequested) != 0
+            && !cancelToken.IsCancellationRequested && !pauseToken.IsPaused)
+        {
+            // 慢尾观察器主动叫醒阻塞的读；原连接已由 innerCts 注册的 stream.Close 关闭。
+            throw new TailHedgeSignalException();
+        }
+        catch (OperationCanceledException) when (!cancelToken.IsCancellationRequested && pauseToken.IsPaused)
+        {
+            throw new PauseInterruptException();
+        }
         catch (ObjectDisposedException exp) // When closing stream manually, ObjectDisposedException will be thrown
         {
-            _logger?.LogError(exp, $"分片 {Chunk.Id} 的连接被服务端关闭或强制取消");
             cancelToken.ThrowIfCancellationRequested();
+            if (!cancelToken.IsCancellationRequested && pauseToken.IsPaused)
+                throw new PauseInterruptException();
             if (innerToken?.IsCancellationRequested == true)
             {
-                _logger?.LogError(exp, $"分片 {Chunk.Id} 读取超时");
-                throw new TaskCanceledException($"分片 {Chunk.Id} 读取超时", exp);
+                _logger?.LogError(exp, $"分片 {Chunk.Id} 读取超时，准备重试（{Chunk.Timeout} ms）");
+                var timeout = new TaskCanceledException($"分片 {Chunk.Id} 读取超时", exp);
+                timeout.Data["GeZiLogged"] = true;
+                throw timeout;
             }
-
+            // P0：只记录一次，外层 Download 看到 GeZiLogged 就不再重复刷异常。
+            _logger?.LogError(exp, $"分片 {Chunk.Id} 连接被关闭，准备重试");
+            exp.Data["GeZiLogged"] = true;
             throw; // throw origin stack trace of exception 
+        }
+        finally
+        {
+            try { tailWakeCts.Cancel(); } catch { }
+            if (tailWatchTask != null)
+            {
+                try { await tailWatchTask.ConfigureAwait(false); } catch { }
+            }
+            tailWakeCts.Dispose();
         }
 
         _logger?.LogDebug($"分片 {Chunk.Id} 数据流读取完成");
@@ -552,5 +856,30 @@ internal class ChunkDownloader
     private void OnDownloadProgressChanged(DownloadProgressChangedEventArgs e)
     {
         DownloadProgressChanged?.Invoke(this, e);
+    }
+
+    /// <summary>P0/GZ-001：记录“发起请求到拿到响应头”的耗时与结果；不记录 URL/头/Cookie。</summary>
+    private async Task<ChunkResponse> OpenTimedAsync(ChunkRequest request, CancellationToken cancel)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            ChunkResponse response = await _transport.OpenAsync(request, cancel).ConfigureAwait(false);
+            clock.Stop();
+            _configuration.TransferMetrics?.RecordOpen(clock.ElapsedMilliseconds, response?.StatusCode ?? 0);
+            return response;
+        }
+        catch (OperationCanceledException)
+        {
+            clock.Stop();
+            _configuration.TransferMetrics?.RecordOpenFailure(clock.ElapsedMilliseconds, true);
+            throw;
+        }
+        catch (Exception)
+        {
+            clock.Stop();
+            _configuration.TransferMetrics?.RecordOpenFailure(clock.ElapsedMilliseconds, false);
+            throw;
+        }
     }
 }

@@ -86,6 +86,9 @@ public sealed class ResumeState
     public ResumeChunk[] Chunks { get; set; } = new ResumeChunk[0];
 
     public DateTime SavedAtUtc { get; set; } = DateTime.UtcNow;
+    /// <summary>P0：true = 所有 Position 均取自已 Flush 到 OS 的 durable 区间。
+    /// 旧版本写出的文件没有该行，默认 false，不能直接信任其进度。</summary>
+    public bool DurableOnly { get; set; }
 
     /// <summary>
     /// 保存前**吃掉分片表里的空洞**（2026-11-01，续传可靠性方案 B）。
