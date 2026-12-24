@@ -1,7 +1,6 @@
 # 测试与质量门禁
 
-本项目约定：**零 NuGet、离线可构建、可复现**。所以测试不引入 xUnit/NUnit，
-而是一个零依赖的控制台断言宿主 —— clone 下来直接跑，不联网。
+自测用控制台断言宿主，默认使用本地数据和回环服务。完整构建需要还原 WebView2 NuGet 包。
 
 ## 一条命令跑完
 
@@ -27,6 +26,7 @@ dotnet run --project tests/GeZi.SelfTest/GeZi.SelfTest.csproj -c Release
 | `pan.*`（45 项） | 四网盘链接识别（含域名伪装拒绝、`pwd1234` 陷阱、子目录 fid）、能力声明、实例创建、未登录判定、迅雷缺验证码提示、夸克适配器、**夸克/UC 凭证不混用** | 新增网盘里唯一能「离线证明正确」的部分，必须扎实 |
 | `map.*`（8 项） | `PanFileEntry` ↔ `QuarkFileEntry` 字段搬运、目录标记、令牌往返、null 容错 | 多网盘与现有 UI 之间唯一的接缝，错一个字段就表现为"文件夹点不进去" |
 | `uc.*` / `ali.*` / `xl.*`（31 项） | **契约测试**：本地 mock 服务器扮演后端，验证请求路径、CSRF 头、share-token 头、captcha 头、`device_id`、请求体字段，以及响应解析成 `DownloadLink` 是否正确 | 不需要账号就能确定性地证明协议实现没写错 |
+| P0 下载引擎 | 暂停中断在途读、恢复时的已写入范围、尾部请求竞速、内存压力保护、Fusion 下载入口的回环测试 | 验证共用下载路径的暂停、写入与收尾行为 |
 
 ### 契约测试是怎么做的
 
@@ -46,7 +46,7 @@ using (var uc = new UcDriveClient("__puus=fake", server.BaseUrl))
 
 ## 真实账号探针（`pan-probe`）
 
-自测不碰网络。真实取链必须用真实账号，用同一个 exe 的探针模式：
+自测不访问网盘。夸克用客户端验证分享解析、列表和取链，以下探针用于 UC、阿里云盘和迅雷。
 
 ```bash
 GeZi.SelfTest.exe pan-probe uc     "<分享链接>" "<__puus 的值>"
@@ -55,7 +55,7 @@ GeZi.SelfTest.exe pan-probe xunlei "<分享链接>" "<pan_token>" "<x-captcha-to
 ```
 
 退出码：`0` 成功 / `2` 参数错误 / `3` 识别或登录失败 / `4` 列目录失败 / `5` 取直链失败。
-成功时末尾打印 `PROBE_OK`；输出里的直链只显示主机名与前 80 字符，不会把可下载地址泄进日志。
+成功时末尾打印 `PROBE_OK`。分享输出前请删除凭据、链接片段和其他账号信息。
 
 详见 [MULTI-PAN.md](MULTI-PAN.md)（含凭证从哪拿、以及各项的验证状态）。
 
@@ -67,21 +67,22 @@ GeZi.SelfTest.exe pan-probe xunlei "<分享链接>" "<pan_token>" "<x-captcha-to
 - 涉及真实网络与 CDN 的用例（吞吐、直链刷新、合并、各网盘取链）**不在自测里** —— 它们依赖账号与
   线上策略，适合放在手工回归清单与 `pan-probe` 中执行。
 
-## 手工回归清单（发版前）
+## 发版前回归顺序
 
-1. 大文件（≥ 1GB）完整下载 + 暂停/继续 + 取消后清理。
-2. 多任务（≥ 3 个）同时下载，观察日志里的连接分配与总并发是否 ≤ 512。
-3. 断点续传：关闭程序后再启动，确认从断点继续而不是重下。
-4. 扫码登录（真实账号）：确认 `pan.quark.cn` 证书校验通过；拒绝自签名证书。
-5. 诊断包：导出后解压，确认只有 `info.txt`、`runtime.log`、`README.txt`。
-6. 四个网盘各跑一次 `pan-probe`，确认 `PROBE_OK`。
+1. 夸克大文件完成后核对已知哈希；接口未提供哈希时，通过受控源或另一可信来源核对内容。
+2. 暂停、关闭程序、重启后续传，检查可恢复范围和最终内容，再做多任务批量下载。
+3. 用同一夸克样本比较竞速策略启用和关闭时的有效吞吐、尾部耗时、整批完成时间、重复字节和本机响应。
+4. 诊断包检查任务摘要与 summary.json，并确认不含 URL、Cookie 或目标路径。
+5. 夸克分享解析、列表和取链回归。只有发布四网盘合集或改动对应适配器时，再按需测 UC、阿里云盘和迅雷。
+
+当前自测入口注册了 59 个命名测试组。P0 验收记录为 664 条断言通过、0 条失败。[P0 状态](P0-STATUS.md)
 
 ## CI
 
 `.github/workflows/build.yml` 在 windows-latest 上执行：
 
-1. `dotnet build GeZi.slnx -c Release -t:Rebuild -p:TreatWarningsAsErrors=true`
+1. 还原依赖后执行 Release 重建，并将编译警告视为错误。
 2. `dotnet run --project tests/GeZi.SelfTest/...`
 3. `python tools/package_release.py --from-build --out artifacts`（产物随 workflow 上传）
 
-任何一步失败即红线，不允许「先合并再修」。
+本地 P0 验收有 5 个编译警告。候选包的 CI 结果、构建和产物记录见发布清单。[发布清单](RELEASE-CHECKLIST.md)
