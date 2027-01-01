@@ -882,10 +882,10 @@ namespace GeZi
         /// <summary>在文件资源管理器中打开当前下载目录；目录不存在时先创建。</summary>
         internal void OnOpenOutDir(object sender, RoutedEventArgs e)
         {
-            string dir = (_settingsPage.OutDirBox.Text ?? "").Trim();
-            if (string.IsNullOrEmpty(dir)) dir = _settings.OutDir;
             try
             {
+                // 用真正生效的下载目录，不依赖设置页是否已创建或输入框里的未保存草稿。
+                string dir = EffectiveOutDir();
                 if (!Directory.Exists(dir))
                 {
                     Directory.CreateDirectory(dir);

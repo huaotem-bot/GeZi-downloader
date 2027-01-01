@@ -887,18 +887,7 @@ namespace GeZi.Providers.Aliyun
                 if (items != null)
                 {
                     foreach (var it in items)
-                    {
-                        string type = PanJson.AsString(PanJson.Get(it, "type")) ?? "";
-                        result.Add(new QuarkFileEntry
-                        {
-                            Fid = PanJson.AsString(PanJson.Get(it, "file_id")) ?? "",
-                            Name = PanJson.AsString(PanJson.Get(it, "name")) ?? "",
-                            Size = PanJson.AsLong(PanJson.Get(it, "size")),
-                            IsDir = string.Equals(type, "folder", StringComparison.OrdinalIgnoreCase),
-                            // 自有文件不需要 share_fid_token；留空让下载器走 GetOwnDownloadLinksAsync
-                            Token = "",
-                        });
-                    }
+                        result.Add(NormalizeOwnEntry(it));
                 }
 
                 marker = PanJson.AsString(PanJson.Get(res, "next_marker")) ?? "";

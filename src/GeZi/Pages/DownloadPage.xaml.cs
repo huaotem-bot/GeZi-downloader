@@ -150,6 +150,24 @@ namespace GeZi
             if (h != null) h.OnShareHistoryButtonClick(sender, e);
         }
 
+        private void OnSortByName(object sender, RoutedEventArgs e)
+        {
+            var h = Host;
+            if (h != null) h.OnSortByName(sender, e);
+        }
+
+        private void OnSortBySize(object sender, RoutedEventArgs e)
+        {
+            var h = Host;
+            if (h != null) h.OnSortBySize(sender, e);
+        }
+
+        private void OnSortByModified(object sender, RoutedEventArgs e)
+        {
+            var h = Host;
+            if (h != null) h.OnSortByModified(sender, e);
+        }
+
         private void OnUp(object sender, RoutedEventArgs e)
         {
             var h = Host;

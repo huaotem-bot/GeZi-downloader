@@ -190,6 +190,7 @@ namespace GeZi
                 HasMore = false,
                 NextPage = 2
             };
+            SortDirItems(_curDir.Items);
             // 旧目录大小计算作废。
             ResetDirSizeScan();
             UpdateDirMoreHint();
@@ -571,6 +572,7 @@ namespace GeZi
         private void ApplyDirView(DirCacheEntry entry)
         {
             _curDir = entry;
+            SortDirItems(entry.Items);
 
             // 换目录清筛选词。
             if (!string.IsNullOrEmpty(_fileFilter))
@@ -629,7 +631,7 @@ namespace GeZi
 
                 var entry = new DirCacheEntry
                 {
-                    Items = SortDirEntries(page.Items),
+                    Items = MapDirEntries(page.Items),
                     NextPage = 2,
                     HasMore = page.HasMore,
                 };

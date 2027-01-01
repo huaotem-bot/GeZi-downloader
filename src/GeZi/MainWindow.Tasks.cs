@@ -183,18 +183,377 @@ namespace GeZi
             }
         }
 
-        /// <summary>目录在前、文件在后，同类按名称排序 —— 与 Python Flet 版一致。</summary>
-        private static List<ShareFileItem> SortDirEntries(IList<QuarkFileEntry> items)
+        /// <summary>把网盘返回的条目映射成列表项（排序统一由 FileSortComparer 处理）。</summary>
+        private static List<ShareFileItem> MapDirEntries(IList<QuarkFileEntry> items)
         {
             return items
-                .OrderBy(it => it.IsDir ? 0 : 1)
-                .ThenBy(it => it.Name, StringComparer.CurrentCultureIgnoreCase)
                 .Select(it => new ShareFileItem
                 {
                     Fid = it.Fid, Name = it.Name, Size = it.Size,
                     IsDir = it.IsDir, Token = it.Token,
+                    ModifiedAtUtc = it.ModifiedAtUtc,
                 })
                 .ToList();
+        }
+
+        // ---- 文件列表排序（#43）：两模式八家共用同一列表，目录恒在前 ----
+
+        private enum FileSortKey { Name, Size, Modified }
+
+        private FileSortKey _fileSortKey = FileSortKey.Name;
+        private bool _fileSortAscending = true;
+        private FileSortComparer _fileSortComparer;
+
+        /// <summary>展示排序器：默认视图（CustomSort）与 _curDir.Items 共用，保证展示顺序与揭示顺序一致。</summary>
+        private sealed class FileSortComparer : IComparer<ShareFileItem>, System.Collections.IComparer
+        {
+            public FileSortKey Key;
+            public bool Ascending;
+
+            int System.Collections.IComparer.Compare(object x, object y)
+            {
+                return Compare(x as ShareFileItem, y as ShareFileItem);
+            }
+
+            public int Compare(ShareFileItem a, ShareFileItem b)
+            {
+                if (ReferenceEquals(a, b)) return 0;
+                if (a == null) return 1;
+                if (b == null) return -1;
+
+                // 目录恒在前，不随升降翻转。
+                int d = (a.IsDir ? 0 : 1).CompareTo(b.IsDir ? 0 : 1);
+                if (d != 0) return d;
+
+                if (Key == FileSortKey.Modified)
+                {
+                    var am = a.ModifiedAtUtc;
+                    var bm = b.ModifiedAtUtc;
+                    // 修改时间未知（null）两种方向都排末尾，不以创建时间顶替。
+                    if (am == null || bm == null)
+                    {
+                        if (am != null) return -1;
+                        if (bm != null) return 1;
+                    }
+                    else
+                    {
+                        int c = am.Value.CompareTo(bm.Value);
+                        if (!Ascending) c = -c;
+                        if (c != 0) return c;
+                    }
+                }
+                else
+                {
+                    int c = Key == FileSortKey.Size
+                        ? a.Size.CompareTo(b.Size)   // 原始字节数，不按格式化文案
+                        : StringComparer.CurrentCultureIgnoreCase.Compare(a.Name ?? "", b.Name ?? "");
+                    if (!Ascending) c = -c;
+                    if (c != 0) return c;
+                }
+
+                // 同值：名称升序，再按 Fid 兜底，保证次序确定。
+                int n = StringComparer.CurrentCultureIgnoreCase.Compare(a.Name ?? "", b.Name ?? "");
+                if (n != 0) return n;
+                return StringComparer.Ordinal.Compare(a.Fid ?? "", b.Fid ?? "");
+            }
+        }
+
+        internal void OnSortByName(object sender, RoutedEventArgs e) { SetFileSort(FileSortKey.Name); }
+        internal void OnSortBySize(object sender, RoutedEventArgs e) { SetFileSort(FileSortKey.Size); }
+        internal void OnSortByModified(object sender, RoutedEventArgs e) { SetFileSort(FileSortKey.Modified); }
+
+        /// <summary>点当前键翻转升降；点其他键：名称默认升序，大小/修改时间默认降序。</summary>
+        private void SetFileSort(FileSortKey key)
+        {
+            if (_fileSortKey == key)
+                _fileSortAscending = !_fileSortAscending;
+            else
+            {
+                _fileSortKey = key;
+                _fileSortAscending = key == FileSortKey.Name;
+            }
+            ApplyFileSort();
+            UpdateSortButtons();
+        }
+
+        /// <summary>按当前排序键/方向重排：默认视图用同一比较器；_curDir.Items 同步排好，_files 用增删差集同步到排序后的前缀并保留已选对象。</summary>
+        private void ApplyFileSort()
+        {
+            var cmp = _fileSortComparer;
+            if (cmp == null) return;
+            cmp.Key = _fileSortKey;
+            cmp.Ascending = _fileSortAscending;
+
+            var list = _downloadPage.FileList;
+            var selected = new List<ShareFileItem>();
+            if (list != null)
+            {
+                foreach (object o in list.SelectedItems)
+                {
+                    var f = o as ShareFileItem;
+                    if (f != null) selected.Add(f);
+                }
+            }
+
+            if (_curDir != null)
+            {
+                SortDirItems(_curDir.Items);
+                // 已选对象必须仍在已展示前缀里，必要时只扩展到其位置；默认仍按原 RevealCount。
+                int target = ExtendTargetForSelected(Math.Min(_curDir.RevealCount, _curDir.Items.Count));
+                var fresh = TrimFilesToPrefix(target);
+                var freshDirs = new List<ShareFileItem>();
+                foreach (var it in fresh)
+                {
+                    _files.Add(it);
+                    if (it.IsDir) freshDirs.Add(it);
+                }
+                _curDir.RevealCount = target;
+                QueueDirSizeScan(freshDirs);
+            }
+
+            // 比较器字段已变：刷新默认视图（会触发 Reset），随后按对象恢复选中态。
+            try { if (_filesView != null) _filesView.Refresh(); } catch { /* 视图下次集合变化会按同一比较器重排 */ }
+
+            if (list != null)
+            {
+                foreach (var f in selected)
+                {
+                    if (_files.Contains(f) && !list.SelectedItems.Contains(f))
+                    {
+                        try { list.SelectedItems.Add(f); } catch { /* 单项恢复失败不影响其余已选对象 */ }
+                    }
+                }
+            }
+        }
+
+        /// <summary>_curDir.Items 与默认视图共用同一比较器。</summary>
+        private void SortDirItems(List<ShareFileItem> items)
+        {
+            if (_fileSortComparer != null && items != null) items.Sort(_fileSortComparer);
+        }
+
+        /// <summary>从 _files 移除不在 _curDir.Items 前 target 条里的项（增删差集，不清空）；返回前 target 条里尚未加入的条目（按当前排序）。</summary>
+        private List<ShareFileItem> TrimFilesToPrefix(int target)
+        {
+            var items = _curDir.Items;
+            if (target > items.Count) target = items.Count;
+            if (target < 0) target = 0;
+
+            var want = new HashSet<ShareFileItem>();
+            for (int i = 0; i < target; i++) want.Add(items[i]);
+            for (int i = _files.Count - 1; i >= 0; i--)
+                if (!want.Contains(_files[i])) _files.RemoveAt(i);
+
+            var have = new HashSet<ShareFileItem>(_files);
+            var fresh = new List<ShareFileItem>();
+            for (int i = 0; i < target; i++)
+            {
+                var it = items[i];
+                if (!have.Contains(it)) fresh.Add(it);
+            }
+            return fresh;
+        }
+
+        /// <summary>已选对象必须留在已展示前缀里，必要时扩展到最末一个已选对象的位置。</summary>
+        private int ExtendTargetForSelected(int target)
+        {
+            var list = _downloadPage.FileList;
+            if (list == null || _curDir == null || list.SelectedItems.Count == 0) return target;
+            var items = _curDir.Items;
+            foreach (object o in list.SelectedItems)
+            {
+                var f = o as ShareFileItem;
+                if (f == null) continue;
+                int idx = items.IndexOf(f);
+                if (idx >= target) target = idx + 1;
+            }
+            return Math.Min(target, items.Count);
+        }
+
+        /// <summary>同步排序按钮的指示箭头：仅当前键显示，降序翻转朝下。</summary>
+        private void UpdateSortButtons()
+        {
+            try
+            {
+                SetSortIndicator(_downloadPage.SortByNameArrow, _fileSortKey == FileSortKey.Name, _fileSortAscending);
+                SetSortIndicator(_downloadPage.SortBySizeArrow, _fileSortKey == FileSortKey.Size, _fileSortAscending);
+                SetSortIndicator(_downloadPage.SortByModifiedArrow, _fileSortKey == FileSortKey.Modified, _fileSortAscending);
+            }
+            catch
+            {
+                // 指示器只是视觉反馈，失败不影响排序本身。
+            }
+        }
+
+        private static void SetSortIndicator(ShapePath arrow, bool active, bool ascending)
+        {
+            if (arrow == null) return;
+            arrow.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            arrow.RenderTransform = active && !ascending
+                ? new RotateTransform(180)
+                : Transform.Identity;
+        }
+
+        /// <summary>UiHost 用的确定性自检：排序按钮真实路由 + 视图顺序 + 已选保留 + 分页续载；失败抛异常。</summary>
+        internal void FileSortingSelfTest()
+        {
+            var prevCurDir = _curDir;
+            var prevFiles = _files.ToList();
+            var prevKey = _fileSortKey;
+            var prevAsc = _fileSortAscending;
+            var prevFilter = _fileFilter;
+            var list = _downloadPage.FileList;
+            try
+            {
+                _fileFilter = "";
+                try { _downloadPage.FileFilterBox.Text = ""; } catch { }
+                _fileSortKey = FileSortKey.Name;
+                _fileSortAscending = true;
+                _curDir = null;
+                list.SelectedItems.Clear();
+                _files.Clear();
+                ApplyFileSort();   // 同步比较器为名称升序
+
+                var t1 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                var t2 = new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc);
+                var t3 = new DateTime(2026, 1, 3, 0, 0, 0, DateTimeKind.Utc);
+
+                var dirB = SelfTestItem("d-b", "DirB", true, 0, t2);
+                var dirA = SelfTestItem("d-a", "DirA", true, 0, null);
+                var fB = SelfTestItem("f-b", "b.txt", false, 300, t3);
+                var fA = SelfTestItem("f-a", "a.txt", false, 300, null);
+                var fC = SelfTestItem("f-c", "c.bin", false, 100, t1);
+
+                // 13 条 > DirRevealSize(10)：先露 10 条，验证排序不默认全量揭示。
+                var all = new List<ShareFileItem> { dirB, dirA, fB, fA, fC };
+                for (int i = 0; i < 8; i++)
+                    all.Add(SelfTestItem("x-" + i, "x" + i + ".dat", false, 50 + i, null));
+
+                _curDir = new DirCacheEntry { Items = all, NextPage = 2, HasMore = false, RevealCount = 0 };
+                SortDirItems(_curDir.Items);
+                RevealNextBatch();
+                UpdateSortButtons();
+
+                SelfTestExpect(_files.Count == DirRevealSize && _curDir.RevealCount == DirRevealSize,
+                    "初始只应露出 " + DirRevealSize + " 条");
+                SelfTestOrder("默认名称升序",
+                    "DirA", "DirB", "a.txt", "b.txt", "c.bin", "x0.dat", "x1.dat", "x2.dat", "x3.dat", "x4.dat");
+
+                // 点「大小」：切到大小降序（真实按钮 Click 经 DownloadPage.Host 路由）。
+                ClickSortButton(_downloadPage.SortBySizeBtn);
+                SelfTestExpect(_fileSortKey == FileSortKey.Size && !_fileSortAscending, "点大小应切到大小降序");
+                SelfTestOrder("大小降序",
+                    "DirA", "DirB", "a.txt", "b.txt", "c.bin", "x7.dat", "x6.dat", "x5.dat", "x4.dat", "x3.dat");
+                SelfTestExpect(_files.Count == DirRevealSize, "排序不应默认全量揭示");
+
+                // 选中小文件与大文件：再点「大小」翻升序，已选对象必须仍在视图与选中态里。
+                list.SelectedItems.Add(dirB);
+                list.SelectedItems.Add(fA);
+                ClickSortButton(_downloadPage.SortBySizeBtn);
+                SelfTestExpect(_fileSortKey == FileSortKey.Size && _fileSortAscending, "再点大小应翻成升序");
+                SelfTestExpect(list.SelectedItems.Contains(dirB) && list.SelectedItems.Contains(fA),
+                    "排序后已选对象应保留选中");
+                SelfTestOrder("大小升序（含已选扩展）",
+                    "DirA", "DirB", "x0.dat", "x1.dat", "x2.dat", "x3.dat", "x4.dat", "x5.dat", "x6.dat", "x7.dat", "c.bin", "a.txt");
+                SelfTestExpect(_files.Count == 12 && _curDir.RevealCount == 12,
+                    "为容纳已选对象只应扩展到第 12 条");
+
+                // 点「修改时间」：切到修改时间降序；未知修改时间（null）两种方向都排末尾。
+                ClickSortButton(_downloadPage.SortByModifiedBtn);
+                SelfTestExpect(_fileSortKey == FileSortKey.Modified && !_fileSortAscending, "点修改时间应切到降序");
+                SelfTestOrder("修改时间降序（未知在末尾）",
+                    "DirB", "DirA", "b.txt", "c.bin", "a.txt", "x0.dat", "x1.dat", "x2.dat", "x3.dat", "x4.dat", "x5.dat", "x6.dat");
+                SelfTestExpect(list.SelectedItems.Contains(dirB) && list.SelectedItems.Contains(fA),
+                    "修改时间排序后已选对象应保留选中");
+
+                ClickSortButton(_downloadPage.SortByModifiedBtn);
+                SelfTestExpect(_fileSortKey == FileSortKey.Modified && _fileSortAscending, "再点修改时间应翻成升序");
+                SelfTestOrder("修改时间升序（未知仍在末尾）",
+                    "DirB", "DirA", "c.bin", "b.txt", "a.txt", "x0.dat", "x1.dat", "x2.dat", "x3.dat", "x4.dat", "x5.dat", "x6.dat");
+
+                // 点「名称」：切回名称升序。
+                ClickSortButton(_downloadPage.SortByNameBtn);
+                SelfTestExpect(_fileSortKey == FileSortKey.Name && _fileSortAscending, "点名称应切到名称升序");
+                SelfTestOrder("名称升序",
+                    "DirA", "DirB", "a.txt", "b.txt", "c.bin", "x0.dat", "x1.dat", "x2.dat", "x3.dat", "x4.dat", "x5.dat", "x6.dat");
+                ClickSortButton(_downloadPage.SortByNameBtn);
+                SelfTestOrder("名称降序（目录仍优先）",
+                    "DirB", "DirA", "x7.dat", "x6.dat", "x5.dat", "x4.dat", "x3.dat", "x2.dat", "x1.dat", "x0.dat", "c.bin", "b.txt", "a.txt");
+                SelfTestExpect(list.SelectedItems.Contains(fA), "名称降序后仍须保留末尾已选对象");
+                ClickSortButton(_downloadPage.SortByNameBtn);
+
+                // 筛选共存：只筛名称，仍按当前排序显示。
+                _downloadPage.FileFilterBox.Text = "b";
+                SelfTestOrder("筛选 b", "DirB", "b.txt", "c.bin");
+                _downloadPage.FileFilterBox.Text = "";
+
+                // 分页合并：新到一页后整体重排，按差集续露下一批。
+                _curDir = new DirCacheEntry { Items = all.Take(DirRevealSize).ToList(), NextPage = 2, HasMore = false, RevealCount = 0 };
+                list.SelectedItems.Clear();
+                _files.Clear();
+                SortDirItems(_curDir.Items);
+                RevealNextBatch();
+                SelfTestExpect(_files.Count == DirRevealSize, "合并前应只露 " + DirRevealSize + " 条");
+                _curDir.Items.Add(SelfTestItem("z-0", "0first.bin", false, 1, t3));
+                SortDirItems(_curDir.Items);
+                RevealNextBatch();
+                SelfTestExpect(_curDir.Items.Count == DirRevealSize + 1 && _files.Count == DirRevealSize + 1,
+                    "新页合并后应续露新增条目");
+                SelfTestOrder("合并后整体排序",
+                    "DirA", "DirB", "0first.bin", "a.txt", "b.txt", "c.bin", "x0.dat", "x1.dat", "x2.dat", "x3.dat", "x4.dat");
+
+                // 在其他目录切换排序后返回旧缓存，首批也必须按新规则选出。
+                var cached = new DirCacheEntry { Items = new List<ShareFileItem>(all), HasMore = false };
+                _curDir = null;
+                _files.Clear();
+                ClickSortButton(_downloadPage.SortBySizeBtn);
+                ApplyDirView(cached);
+                SelfTestExpect(_files.Count == DirRevealSize, "缓存恢复仍应只揭示首批");
+                SelfTestOrder("返回缓存按当前大小降序揭示",
+                    "DirA", "DirB", "a.txt", "b.txt", "c.bin", "x7.dat", "x6.dat", "x5.dat", "x4.dat", "x3.dat");
+            }
+            finally
+            {
+                try { list.SelectedItems.Clear(); } catch { }
+                _curDir = prevCurDir;
+                _fileSortKey = prevKey;
+                _fileSortAscending = prevAsc;
+                _fileFilter = prevFilter;
+                try { _downloadPage.FileFilterBox.Text = prevFilter ?? ""; } catch { }
+                _files.Clear();
+                foreach (var f in prevFiles) _files.Add(f);
+                try { ApplyFileSort(); } catch { }
+                UpdateSortButtons();
+            }
+        }
+
+        private static ShareFileItem SelfTestItem(string fid, string name, bool isDir, long size, DateTime? modifiedAtUtc)
+        {
+            return new ShareFileItem
+            {
+                Fid = fid, Name = name, IsDir = isDir, Size = size, ModifiedAtUtc = modifiedAtUtc,
+                DirSize = isDir ? (long?)0 : null,
+            };
+        }
+
+        private static void SelfTestExpect(bool cond, string msg)
+        {
+            if (!cond) throw new InvalidOperationException("文件排序自检失败: " + msg);
+        }
+
+        private static void ClickSortButton(Button btn)
+        {
+            if (btn == null) throw new InvalidOperationException("文件排序自检失败: 排序按钮不存在");
+            btn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent, btn));
+        }
+
+        private void SelfTestOrder(string label, params string[] expectedNames)
+        {
+            var view = _filesView.Cast<ShareFileItem>().ToList();
+            var actual = view.Select(f => f.Name).ToArray();
+            if (actual.Length != expectedNames.Length || !actual.SequenceEqual(expectedNames))
+                throw new InvalidOperationException("文件排序自检失败[" + label + "]: 期望 "
+                    + string.Join(",", expectedNames) + " 实际 " + string.Join(",", actual));
         }
 
         /// <summary>「顺次取链 + 顺次下载」的批次上下文。</summary>

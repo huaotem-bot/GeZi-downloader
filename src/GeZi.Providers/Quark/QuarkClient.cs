@@ -962,7 +962,7 @@ namespace GeZi.Providers.Quark
 
         // ---------------- 归一化与 JSON 工具 ----------------
 
-        private static QuarkFileEntry Normalize(object itObj, bool share)
+        internal static QuarkFileEntry Normalize(object itObj, bool share)
         {
             var it = AsDict(itObj) ?? new Dictionary<string, object>();
             return new QuarkFileEntry
@@ -972,6 +972,7 @@ namespace GeZi.Providers.Quark
                 Size = AsLong(Get(it, "size")),
                 IsDir = AsBool(Get(it, "dir")),
                 Token = share ? (AsString(Get(it, "share_fid_token")) ?? "") : "",
+                ModifiedAtUtc = PanTime.FromUnix(Get(it, "updated_at")),
             };
         }
 

@@ -76,6 +76,9 @@ namespace GeZi.Core.Api
         public string Sha1 { get; set; }
         public string Sha256 { get; set; }
 
+        /// <summary>最后修改时间（UTC）。服务端未提供/非法为 null，绝不以创建时间替代。</summary>
+        public DateTime? ModifiedAtUtc { get; set; }
+
         public PanFileEntry Clone()
         {
             return (PanFileEntry)MemberwiseClone();

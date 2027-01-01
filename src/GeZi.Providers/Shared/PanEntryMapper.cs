@@ -24,6 +24,7 @@ namespace GeZi.Providers.Shared
                 Size = src.Size,
                 IsDir = src.IsDir,
                 Token = src.Token ?? "",
+                ModifiedAtUtc = src.ModifiedAtUtc,
             };
         }
 
@@ -52,6 +53,7 @@ namespace GeZi.Providers.Shared
                 Size = src.Size,
                 IsDir = src.IsDir,
                 Token = src.Token ?? "",
+                ModifiedAtUtc = src.ModifiedAtUtc,
             };
         }
 

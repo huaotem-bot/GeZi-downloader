@@ -267,13 +267,18 @@ namespace GeZi
             return one;
         }
 
-        /// <summary>把下一批（ 条）放进列表。</summary>
+        /// <summary>把下一批（DirRevealSize 条）放进列表；按当前排序同步已展示前缀，用增删差集保留对象与已选条目。</summary>
         private void RevealNextBatch()
         {
             if (_curDir == null) return;
-            int from = _curDir.RevealCount;
-            int to = Math.Min(from + DirRevealSize, _curDir.Items.Count);
-            if (to <= from) return;
+            int target = ExtendTargetForSelected(Math.Min(_curDir.RevealCount + DirRevealSize, _curDir.Items.Count));
+            var fresh = TrimFilesToPrefix(target);
+
+            if (fresh.Count == 0)
+            {
+                _curDir.RevealCount = target;
+                return;
+            }
 
             var freshDirs = new List<ShareFileItem>();
             var pending = new List<KeyValuePair<ShareFileItem, int>>();
@@ -303,14 +308,13 @@ namespace GeZi
             };
             _downloadPage.FileList.ItemContainerGenerator.StatusChanged += onGenerated;
 
-            for (int i = from; i < to; i++)
+            foreach (var it in fresh)
             {
-                var it = _curDir.Items[i];
                 _files.Add(it);
                 if (it.IsDir) freshDirs.Add(it);
                 pending.Add(new KeyValuePair<ShareFileItem, int>(it, stagger++));
             }
-            _curDir.RevealCount = to;
+            _curDir.RevealCount = target;
 
             // 只算刚露出的文件夹。
             QueueDirSizeScan(freshDirs);
@@ -929,7 +933,7 @@ namespace GeZi
         }
 
         /// <summary>真正可用的下载根目录。</summary>
-        private string EffectiveOutDir()
+        internal string EffectiveOutDir()
         {
             string dir = (_settings.OutDir ?? "").Trim();
             if (dir.Length > 0) return dir;

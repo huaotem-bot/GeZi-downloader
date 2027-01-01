@@ -127,7 +127,8 @@ namespace GeZi
             {
                 var page = await FetchDirPageAsync(fid, _curDir.NextPage);
                 if (token != _dirLoadToken) return;   // 期间又切了目录 → 作废
-                _curDir.Items.AddRange(SortDirEntries(page.Items));
+                _curDir.Items.AddRange(MapDirEntries(page.Items));
+                SortDirItems(_curDir.Items);
                 _curDir.NextPage++;
                 _curDir.HasMore = page.HasMore;
                 RevealNextBatch();

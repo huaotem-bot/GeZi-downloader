@@ -1041,6 +1041,7 @@ namespace GeZi.Providers.Xunlei
                         Size = e.Size,
                         IsDir = e.IsDir,
                         Token = "",
+                        ModifiedAtUtc = e.ModifiedAtUtc,
                     });
                 }
 

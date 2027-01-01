@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using GeZi.Core.Api;
+using GeZi.Core.Support;
 
 namespace GeZi.Providers.C139
 {
@@ -101,6 +102,7 @@ namespace GeZi.Providers.C139
                     Size = 0,
                     IsDir = true,
                     Token = id,
+                    ModifiedAtUtc = PanTime.FromText(PanJson.Get(o, "udTime")),
                 });
             }
             foreach (object o in PanJson.AsArray(coLst) ?? new object[0])
@@ -117,6 +119,7 @@ namespace GeZi.Providers.C139
                     Size = PanJson.AsLong(PanJson.Get(o, "coSize")),
                     IsDir = dir,
                     Token = id,
+                    ModifiedAtUtc = PanTime.FromText(PanJson.Get(o, "udTime")),
                 });
             }
             return list;
@@ -136,6 +139,7 @@ namespace GeZi.Providers.C139
                 Size = PanJson.AsLong(PanJson.Get(item, "size")),
                 IsDir = dir,
                 Token = id,
+                ModifiedAtUtc = PanTime.FromText(PanJson.Get(item, "updatedAt")),
             };
         }
     }

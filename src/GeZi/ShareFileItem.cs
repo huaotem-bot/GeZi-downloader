@@ -1,6 +1,8 @@
 // GeZi —— 多网盘下载器 (Multi-cloud downloader)
 
+using System;
 using System.ComponentModel;
+using System.Globalization;
 using GeZi.Providers;
 using GeZi.Providers.Quark;
 using GeZi.Providers.Uc;
@@ -24,6 +26,19 @@ namespace GeZi
 
         public string RelDir { get; set; } = "";
         public bool IsDir { get; set; }
+
+        /// <summary>网盘返回的修改时间（UTC）；未知为 null，不用创建时间顶替。</summary>
+        public DateTime? ModifiedAtUtc { get; set; }
+
+        /// <summary>列表显示的修改时间（转本地时间）；未知显示「—」。</summary>
+        public string ModifiedAtText
+        {
+            get
+            {
+                if (ModifiedAtUtc == null) return "—";
+                return ModifiedAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+            }
+        }
 
         private long? _dirSize;
         private bool _dirSizeFailed;

@@ -246,7 +246,7 @@ namespace GeZi.Providers.Tianyi
             return list;
         }
 
-        private static PanFileEntry MapOne(object o, bool dir)
+        internal static PanFileEntry MapOne(object o, bool dir)
         {
             string id = PanJson.AsString(PanJson.Get(o, "id"))
                         ?? PanJson.AsString(PanJson.Get(o, "fileId")) ?? "";
@@ -259,6 +259,7 @@ namespace GeZi.Providers.Tianyi
                 IsDir = dir,
                 Token = id,
                 Md5 = PanJson.AsString(PanJson.Get(o, "md5")),
+                ModifiedAtUtc = PanTime.FromText(PanJson.Get(o, "lastOpTime")),
             };
         }
 
@@ -566,6 +567,7 @@ namespace GeZi.Providers.Tianyi
                         list.Add(new QuarkFileEntry
                         {
                             Fid = e.Fid, Name = e.Name, Size = e.Size, IsDir = e.IsDir, Token = e.Token,
+                            ModifiedAtUtc = e.ModifiedAtUtc,
                         });
                         added++;
                     }

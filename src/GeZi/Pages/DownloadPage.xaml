@@ -526,10 +526,54 @@
                             <Border Grid.Row="1" Style="{StaticResource Card}" Padding="0">
                                 <Grid>
                                     <Grid.RowDefinitions>
-                                        <!-- 列表占满；底部那行只在"还有没加载完的"时候才有高度 -->
+                                        <!-- 顶部排序栏；列表占满；底部那行只在"还有没加载完的"时候才有高度 -->
+                                        <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="*"/>
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
+                                    <!-- 排序栏（#43）：分享/我的网盘两模式八家共用；点当前键翻转升降，目录恒在前 -->
+                                    <StackPanel Grid.Row="0" Orientation="Horizontal" HorizontalAlignment="Right"
+                                                Margin="8,6,8,2">
+                                        <Button x:Name="SortByNameBtn" Click="OnSortByName"
+                                                Style="{StaticResource ToolButton}" Padding="8,4"
+                                                ToolTip="按名称排序（再点切换升/降序）">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="名称" VerticalAlignment="Center"/>
+                                                <Path x:Name="SortByNameArrow" Data="{StaticResource IconArrowUp}"
+                                                      Stretch="Uniform" Width="10" Height="10" Margin="4,0,0,0"
+                                                      VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5"
+                                                      Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="2"
+                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                      StrokeLineJoin="Round"/>
+                                            </StackPanel>
+                                        </Button>
+                                        <Button x:Name="SortBySizeBtn" Click="OnSortBySize"
+                                                Style="{StaticResource ToolButton}" Padding="8,4"
+                                                ToolTip="按大小排序（再点切换升/降序）">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="大小" VerticalAlignment="Center"/>
+                                                <Path x:Name="SortBySizeArrow" Data="{StaticResource IconArrowUp}"
+                                                      Stretch="Uniform" Width="10" Height="10" Margin="4,0,0,0"
+                                                      VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5"
+                                                      Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="2"
+                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                      StrokeLineJoin="Round"/>
+                                            </StackPanel>
+                                        </Button>
+                                        <Button x:Name="SortByModifiedBtn" Click="OnSortByModified"
+                                                Style="{StaticResource ToolButton}" Padding="8,4" Margin="0"
+                                                ToolTip="按修改时间排序（再点切换升/降序）">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="修改时间" VerticalAlignment="Center"/>
+                                                <Path x:Name="SortByModifiedArrow" Data="{StaticResource IconArrowUp}"
+                                                      Stretch="Uniform" Width="10" Height="10" Margin="4,0,0,0"
+                                                      VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5"
+                                                      Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="2"
+                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                      StrokeLineJoin="Round"/>
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
                                     <!-- ⚠️ SelectionMode=Extended 本来 Shift+点击 = **连选**（整段区间）。
                                          用户要求「可以使用 shift 多选，但不是连选」——
                                          即 Shift+点击只切换**这一个**项的选中态。
@@ -537,7 +581,7 @@
                                          单击 = 选中，**双击文件夹才进目录**
                                          （OnFileListDoubleClick）。第三方分支 v2.4 曾改成
                                          「单击直接进入」并摘掉本事件，**我们不采纳**那个改动。 -->
-                                    <ListBox x:Name="FileList" SelectionMode="Extended"
+                                    <ListBox x:Name="FileList" Grid.Row="1" SelectionMode="Extended"
                                              Style="{StaticResource PlainListBox}"
                                              ItemContainerStyle="{StaticResource FileListItem}"
                                              IsTextSearchEnabled="False"
@@ -629,6 +673,7 @@
                                                         <ColumnDefinition Width="Auto"/>
                                                         <ColumnDefinition Width="*"/>
                                                         <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="Auto"/>
                                                     </Grid.ColumnDefinitions>
                                                     <!--
                                                         目录/文件图标。
@@ -670,6 +715,9 @@
                                                     <TextBlock Grid.Column="2" Text="{Binding SizeText}"
                                                                VerticalAlignment="Center"
                                                                Style="{StaticResource TertiaryText}"/>
+                                                    <TextBlock Grid.Column="3" Text="{Binding ModifiedAtText}"
+                                                               VerticalAlignment="Center" Margin="16,0,0,0"
+                                                               Style="{StaticResource TertiaryText}"/>
                                                 </Grid>
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>
@@ -686,7 +734,7 @@
                                          改为静态显示 —— 加载态靠文字说明，不靠动效抢注意力。
                                          ⚠️ 这不影响 UiBusy.cs 的按钮「加载中」态（那是另一套，MinBusyMs=280），
                                          也不影响 LoadingSpinner 样式本身（仍在 Styles.xaml，可复用）。 -->
-                                    <StackPanel x:Name="FileLoadingState" IsHitTestVisible="False"
+                                    <StackPanel x:Name="FileLoadingState" Grid.Row="1" IsHitTestVisible="False"
                                                 HorizontalAlignment="Center" VerticalAlignment="Center"
                                                 Visibility="Collapsed">
                                         <Path Data="{StaticResource IconSpinner}"
@@ -698,7 +746,7 @@
                                     </StackPanel>
 
                                     <!-- 空 -->
-                                    <StackPanel x:Name="FileEmptyState" IsHitTestVisible="False"
+                                    <StackPanel x:Name="FileEmptyState" Grid.Row="1" IsHitTestVisible="False"
                                                 HorizontalAlignment="Center" VerticalAlignment="Center"
                                                 Visibility="Collapsed">
                                         <!-- 空状态改 Notion 式三级层级：
@@ -724,7 +772,7 @@
 
                                     <!-- 分页提示：目录大时列表一次只"露"一批条目，
                                          这行告诉用户"下面还有"，滚到底会自动续上（见 LoadMoreItems）。 -->
-                                    <TextBlock x:Name="FileMoreHint" Grid.Row="1"
+                                    <TextBlock x:Name="FileMoreHint" Grid.Row="2"
                                                Visibility="Collapsed"
                                                HorizontalAlignment="Center" Margin="0,2,0,10"
                                                Foreground="{DynamicResource TextTertiaryBrush}"

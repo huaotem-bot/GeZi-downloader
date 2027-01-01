@@ -469,6 +469,10 @@ namespace GeZi
                 return w.Length == 0 ||
                        (f.Name ?? "").IndexOf(w, StringComparison.CurrentCultureIgnoreCase) >= 0;
             };
+            // 文件列表排序（#43）：默认视图与 _curDir.Items 共用同一比较器，目录恒在前，默认名称升序。
+            _fileSortComparer = new FileSortComparer { Key = _fileSortKey, Ascending = _fileSortAscending };
+            var filesList = _filesView as System.Windows.Data.ListCollectionView;
+            if (filesList != null) filesList.CustomSort = _fileSortComparer;
             // ICollectionView 包层：切 Tab 只 Refresh。
             _taskView = System.Windows.Data.CollectionViewSource.GetDefaultView(_tasks);
             _taskView.Filter = TaskFilterPredicate;
@@ -480,6 +484,7 @@ namespace GeZi
                 new System.Windows.Data.PropertyGroupDescription("TaskGroupName"));
             if (_tasksPage != null) _tasksPage.TaskList.ItemsSource = _taskView;
             _downloadPage.ShareModeRadio.IsChecked = true;
+            UpdateSortButtons();
 
             // 侧栏与内容区初始对齐。
             UpdateAccountCard(null, 0, 0);

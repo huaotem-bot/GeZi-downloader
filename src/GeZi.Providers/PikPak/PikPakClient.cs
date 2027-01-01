@@ -510,7 +510,7 @@ namespace GeZi.Providers.PikPak
             return i >= 0 ? path.Substring(i + 1) : path;
         }
 
-        private static List<PanFileEntry> MapShareFiles(object files, string parentPath)
+        internal static List<PanFileEntry> MapShareFiles(object files, string parentPath)
         {
             var list = new List<PanFileEntry>();
             foreach (object o in PanJson.AsArray(files) ?? new object[0])
@@ -526,6 +526,7 @@ namespace GeZi.Providers.PikPak
                     Size = PanJson.AsLong(PanJson.Get(o, "size")),
                     IsDir = dir,
                     Token = full,
+                    ModifiedAtUtc = PanTime.FromIso(PanJson.Get(o, "modified_time")),
                 });
             }
             return list;
@@ -754,17 +755,10 @@ namespace GeZi.Providers.PikPak
                     "GET:/drive/v1/files", cancel);
                 foreach (object o in PanJson.AsArray(PanJson.Get(res, "files")) ?? new object[0])
                 {
-                    string id = PanJson.AsString(PanJson.Get(o, "id")) ?? "";
-                    if (string.IsNullOrEmpty(id) || !seen.Add(id))
+                    QuarkFileEntry e = MapOwnEntry(o);
+                    if (string.IsNullOrEmpty(e.Fid) || !seen.Add(e.Fid))
                         continue;
-                    list.Add(new QuarkFileEntry
-                    {
-                        Fid = id,
-                        Name = PanJson.AsString(PanJson.Get(o, "name")) ?? "",
-                        Size = PanJson.AsLong(PanJson.Get(o, "size")),
-                        IsDir = PanJson.AsString(PanJson.Get(o, "kind")) == "drive#folder",
-                        Token = id,
-                    });
+                    list.Add(e);
                 }
                 string next = PanJson.AsString(PanJson.Get(res, "next_page_token")) ?? "";
                 if (string.IsNullOrEmpty(next) || next == pageToken)
@@ -772,6 +766,21 @@ namespace GeZi.Providers.PikPak
                 pageToken = next;
             }
             return list;
+        }
+
+        /// <summary>自有网盘条目归一化：modified_time 为真实修改时间（ISO 8601）。</summary>
+        internal static QuarkFileEntry MapOwnEntry(object o)
+        {
+            string id = PanJson.AsString(PanJson.Get(o, "id")) ?? "";
+            return new QuarkFileEntry
+            {
+                Fid = id,
+                Name = PanJson.AsString(PanJson.Get(o, "name")) ?? "",
+                Size = PanJson.AsLong(PanJson.Get(o, "size")),
+                IsDir = PanJson.AsString(PanJson.Get(o, "kind")) == "drive#folder",
+                Token = id,
+                ModifiedAtUtc = PanTime.FromIso(PanJson.Get(o, "modified_time")),
+            };
         }
 
         public async Task<PanSpaceInfo> GetSpaceAsync(CancellationToken cancel = default)

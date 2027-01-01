@@ -311,21 +311,29 @@ namespace GeZi.Providers.Pan115
             {
                 foreach (var it in arr)
                 {
-                    string fid = PanJson.AsString(PanJson.Get(it, "fid")) ?? "";
-                    bool isDir = AsLongOr(PanJson.Get(it, "fc"), fid.Length == 0 ? 0 : 1) == 0;
-                    string id = isDir ? (PanJson.AsString(PanJson.Get(it, "cid")) ?? "") : fid;
-                    if (string.IsNullOrEmpty(id)) continue;
-                    list.Add(new PanFileEntry
-                    {
-                        Fid = id,
-                        Name = PanJson.AsString(PanJson.Get(it, "n")) ?? "",
-                        Size = isDir ? 0 : PanJson.AsLong(PanJson.Get(it, "s")),
-                        IsDir = isDir,
-                        Token = PanJson.AsString(PanJson.Get(it, "pc")) ?? "",
-                    });
+                    PanFileEntry e = MapShareEntry(it);
+                    if (string.IsNullOrEmpty(e.Fid)) continue;
+                    list.Add(e);
                 }
             }
             return list;
+        }
+
+        /// <summary>分享列表条目归一化：snap 的 t 是秒级修改时间（te 若存在也优先）。</summary>
+        internal static PanFileEntry MapShareEntry(object it)
+        {
+            string fid = PanJson.AsString(PanJson.Get(it, "fid")) ?? "";
+            bool isDir = AsLongOr(PanJson.Get(it, "fc"), fid.Length == 0 ? 0 : 1) == 0;
+            string id = isDir ? (PanJson.AsString(PanJson.Get(it, "cid")) ?? "") : fid;
+            return new PanFileEntry
+            {
+                Fid = id,
+                Name = PanJson.AsString(PanJson.Get(it, "n")) ?? "",
+                Size = isDir ? 0 : PanJson.AsLong(PanJson.Get(it, "s")),
+                IsDir = isDir,
+                Token = PanJson.AsString(PanJson.Get(it, "pc")) ?? "",
+                ModifiedAtUtc = PanTime.FromUnix(PanJson.Get(it, "te") ?? PanJson.Get(it, "t")),
+            };
         }
 
         public async Task<IReadOnlyList<DownloadLink>> GetShareDownloadLinksAsync(
@@ -636,24 +644,33 @@ namespace GeZi.Providers.Pan115
                 if (arr == null || arr.Length == 0) break;
                 foreach (var it in arr)
                 {
-                    string fid = PanJson.AsString(PanJson.Get(it, "fid")) ?? "";
-                    bool isDir = string.IsNullOrEmpty(fid);
-                    string id = isDir ? (PanJson.AsString(PanJson.Get(it, "cid")) ?? "") : fid;
-                    if (string.IsNullOrEmpty(id)) continue;
-                    list.Add(new QuarkFileEntry
-                    {
-                        Fid = id,
-                        Name = PanJson.AsString(PanJson.Get(it, "n")) ?? "",
-                        Size = isDir ? 0 : PanJson.AsLong(PanJson.Get(it, "s")),
-                        IsDir = isDir,
-                        Token = PanJson.AsString(PanJson.Get(it, "pc")) ?? "",
-                    });
+                    QuarkFileEntry e = MapOwnEntry(it);
+                    if (string.IsNullOrEmpty(e.Fid)) continue;
+                    list.Add(e);
                 }
                 long count = PanJson.AsLong(PanJson.Get(res, "count"));
                 offset += arr.Length;
                 if (arr.Length < 100 || (count > 0 && offset >= count)) break;
             }
             return list;
+        }
+
+        /// <summary>自有网盘条目归一化：te/tu/upt 为修改时间；t 是创建时间，不作回退。</summary>
+        internal static QuarkFileEntry MapOwnEntry(object it)
+        {
+            string fid = PanJson.AsString(PanJson.Get(it, "fid")) ?? "";
+            bool isDir = string.IsNullOrEmpty(fid);
+            string id = isDir ? (PanJson.AsString(PanJson.Get(it, "cid")) ?? "") : fid;
+            return new QuarkFileEntry
+            {
+                Fid = id,
+                Name = PanJson.AsString(PanJson.Get(it, "n")) ?? "",
+                Size = isDir ? 0 : PanJson.AsLong(PanJson.Get(it, "s")),
+                IsDir = isDir,
+                Token = PanJson.AsString(PanJson.Get(it, "pc")) ?? "",
+                ModifiedAtUtc = PanTime.FromUnix(
+                    PanJson.Get(it, "te") ?? PanJson.Get(it, "tu") ?? PanJson.Get(it, "upt")),
+            };
         }
 
         public async Task<PanSpaceInfo> GetSpaceAsync(CancellationToken cancel = default)

@@ -579,6 +579,7 @@ namespace GeZi.Providers.C139
                     list.Add(new QuarkFileEntry
                     {
                         Fid = e.Fid, Name = e.Name, Size = e.Size, IsDir = e.IsDir, Token = e.Token,
+                        ModifiedAtUtc = e.ModifiedAtUtc,
                     });
                 }
                 string next = PanJson.AsString(PanJson.Get(data, "nextPageCursor"));

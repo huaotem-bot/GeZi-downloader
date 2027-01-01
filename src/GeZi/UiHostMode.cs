@@ -122,6 +122,17 @@ namespace GeZi
                         if (code == 0) code = 1;
                     }
 
+                    try
+                    {
+                        TestFileSorting(win);
+                        Stage("FileSorting=ok");
+                    }
+                    catch (Exception ex)
+                    {
+                        Stage("FileSorting=失败 " + ex.Message);
+                        if (code == 0) code = 1;
+                    }
+
                     // 2026-12-06：横向滚轮选择器是弹窗里动态创建的，不在主窗口树里。
                     // 这里单独建一个并 SetItems，确认构造 / 布局 / 定位不会抛异常。
                     try
@@ -162,6 +173,13 @@ namespace GeZi
             }));
 
             return true;
+        }
+
+        /// <summary>文件排序确定性自检（不联网、不弹窗）：失败抛异常。</summary>
+        internal static void TestFileSorting(MainWindow win)
+        {
+            if (win == null) throw new ArgumentNullException(nameof(win));
+            win.FileSortingSelfTest();
         }
 
         /// <summary>泵 毫秒的消息。</summary>

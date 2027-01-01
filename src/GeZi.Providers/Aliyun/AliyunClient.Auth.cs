@@ -798,7 +798,7 @@ namespace GeZi.Providers.Aliyun
             }
         }
 
-        private static PanFileEntry NormalizeEntry(object it)
+        internal static PanFileEntry NormalizeEntry(object it)
         {
             var d = PanJson.AsDict(it);
             if (d == null)
@@ -814,6 +814,23 @@ namespace GeZi.Providers.Aliyun
                 Token = PanJson.AsString(PanJson.Get(d, "file_id")) ?? "",
                 // 阿里的 content_hash 通常是 sha1，这里按 sha1 存；下载完成后按它校验
                 Sha1 = PanJson.AsString(PanJson.Get(d, "content_hash")),
+                ModifiedAtUtc = PanTime.FromIso(PanJson.Get(d, "updated_at")),
+            };
+        }
+
+        /// <summary>自有网盘列表条目归一化（Items 与分享 Items 字段一致，Token 留空）。</summary>
+        internal static QuarkFileEntry NormalizeOwnEntry(object it)
+        {
+            string type = PanJson.AsString(PanJson.Get(it, "type")) ?? "";
+            return new QuarkFileEntry
+            {
+                Fid = PanJson.AsString(PanJson.Get(it, "file_id")) ?? "",
+                Name = PanJson.AsString(PanJson.Get(it, "name")) ?? "",
+                Size = PanJson.AsLong(PanJson.Get(it, "size")),
+                IsDir = string.Equals(type, "folder", StringComparison.OrdinalIgnoreCase),
+                // 自有文件不需要 share_fid_token；留空让下载器走 GetOwnDownloadLinksAsync
+                Token = "",
+                ModifiedAtUtc = PanTime.FromIso(PanJson.Get(it, "updated_at")),
             };
         }
 

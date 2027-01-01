@@ -116,6 +116,7 @@ namespace GeZi.Providers.Quark
                         Size = e.Size,
                         IsDir = e.IsDir,
                         Token = e.Token,
+                        ModifiedAtUtc = e.ModifiedAtUtc,
                     });
                 }
             }

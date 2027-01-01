@@ -11,5 +11,7 @@ namespace GeZi.Core.Models
         public bool IsDir { get; set; }
         /// <summary>分享场景下的 share_fid_token，取直链时需要。</summary>
         public string Token { get; set; }
+        /// <summary>最后修改时间（UTC）。服务端未提供/非法为 null。</summary>
+        public System.DateTime? ModifiedAtUtc { get; set; }
     }
 }

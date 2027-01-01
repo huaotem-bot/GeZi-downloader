@@ -603,7 +603,7 @@ namespace GeZi.Providers.Xunlei
             return s;
         }
 
-        private static PanFileEntry NormalizeEntry(object it)
+        internal static PanFileEntry NormalizeEntry(object it)
         {
             var d = PanJson.AsDict(it);
             if (d == null)
@@ -624,6 +624,7 @@ namespace GeZi.Providers.Xunlei
                 // 2026-12-23：先取 link.url（原始文件链），再回退 web_content_link（限速链）。
                 DirectUrl = PanJson.AsString(PanJson.GetPath(d, "link", "url"))
                             ?? PanJson.AsString(PanJson.Get(d, "web_content_link")),
+                ModifiedAtUtc = PanTime.FromIso(PanJson.Get(d, "modified_time")),
             };
         }
 

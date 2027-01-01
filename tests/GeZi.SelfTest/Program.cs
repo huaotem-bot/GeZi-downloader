@@ -87,6 +87,7 @@ namespace GeZi.SelfTest
                 Run("pan_url_parser", TestPanUrlParser);
                 Run("pan_providers", TestPanProviders);
                 Run("pan_entry_mapper", TestPanEntryMapper);
+                Run("pan_modified_time", TestPanModifiedTime);
                 Run("pan_contract_uc", TestUcContract);
                 Run("pan_contract_aliyun", TestAliyunContract);
                 Run("pan_contract_xunlei", TestXunleiContract);
@@ -857,6 +858,156 @@ namespace GeZi.SelfTest
             Check("map.roundtrip", roundTrip.Fid == pan.Fid && roundTrip.Name == pan.Name
                 && roundTrip.Size == pan.Size && roundTrip.Token == pan.Token
                 && roundTrip.IsDir == pan.IsDir);
+        }
+
+        /// <summary>#43：八家网盘的修改时间解析与条目映射（UTC；缺失/非法为 null，不以创建时间替代）。</summary>
+        private static void TestPanModifiedTime()
+        {
+            var expect = new DateTime(2023, 11, 14, 22, 13, 20, DateTimeKind.Utc);
+
+            // ---- 共享解析器：Unix 秒/毫秒 ----
+            var sec = PanTime.FromUnix(1700000000L);
+            Check("time.unix_seconds", sec.HasValue && sec.Value == expect && sec.Value.Kind == DateTimeKind.Utc);
+            var ms = PanTime.FromUnix(1700000000000L);
+            Check("time.unix_milliseconds", ms.HasValue && ms.Value == expect && ms.Value.Kind == DateTimeKind.Utc);
+            var msStr = PanTime.FromUnix("1700000000000");
+            Check("time.unix_ms_string", msStr.HasValue && msStr.Value == expect);
+
+            // ---- ISO8601（Z 与带偏移等价）----
+            var z = PanTime.FromIso("2023-11-14T22:13:20Z");
+            Check("time.iso_z", z.HasValue && z.Value == expect && z.Value.Kind == DateTimeKind.Utc);
+            var off = PanTime.FromIso("2023-11-15T06:13:20+08:00");
+            Check("time.iso_offset", off.HasValue && off.Value == expect && off.Value.Kind == DateTimeKind.Utc);
+            var frac = PanTime.FromIso("2023-11-15T06:13:20.500+08:00");
+            Check("time.iso_fraction", frac.HasValue && frac.Value == expect.AddMilliseconds(500));
+
+            // ---- 服务端本地格式：北京时间 ----
+            var bj = PanTime.FromText("2023-11-15 06:13:20");
+            Check("time.beijing_datetime", bj.HasValue && bj.Value == expect && bj.Value.Kind == DateTimeKind.Utc);
+            var compact = PanTime.FromText("20231115061320");
+            Check("time.beijing_compact", compact.HasValue && compact.Value == expect);
+            var isoText = PanTime.FromText("2025-11-06T15:54:10.867+08:00");
+            Check("time.text_iso", isoText.HasValue
+                && isoText.Value == new DateTime(2025, 11, 6, 7, 54, 10, 867, DateTimeKind.Utc));
+
+            // ---- 缺失/非法/越界 → null ----
+            Check("time.null_safe",
+                !PanTime.FromUnix(null).HasValue
+                && !PanTime.FromUnix("").HasValue
+                && !PanTime.FromUnix("abc").HasValue
+                && !PanTime.FromUnix(0L).HasValue
+                && !PanTime.FromUnix(-1L).HasValue
+                && !PanTime.FromUnix(long.MaxValue).HasValue
+                && !PanTime.FromUnix("253402300800000").HasValue);
+            Check("time.bad_text",
+                !PanTime.FromIso(null).HasValue
+                && !PanTime.FromIso("").HasValue
+                && !PanTime.FromIso("2023-11-14 22:13:20").HasValue
+                && !PanTime.FromIso("not-a-date").HasValue
+                && !PanTime.FromText("2026-13-99 99:99:99").HasValue
+                && !PanTime.FromText("20261399999999").HasValue);
+
+            // ---- 双向映射保留字段（空值不伪造）----
+            var pan = new PanFileEntry
+            {
+                Fid = "f1", Name = "a.mp4", Size = 1, Token = "tk", ModifiedAtUtc = expect,
+            };
+            var mapped = PanEntryMapper.ToQuarkEntry(pan);
+            Check("map.modified_to_quark", mapped.ModifiedAtUtc == expect);
+            Check("map.modified_back", PanEntryMapper.ToPanEntry(mapped).ModifiedAtUtc == expect);
+            Check("map.modified_clone", pan.Clone().ModifiedAtUtc == expect);
+            var noTime = PanEntryMapper.ToQuarkEntry(new PanFileEntry { Fid = "f2", Name = "b" });
+            Check("map.modified_null", !noTime.ModifiedAtUtc.HasValue
+                && !PanEntryMapper.ToPanEntry(noTime).ModifiedAtUtc.HasValue);
+
+            // ---- 八家解析分支（固定响应，不联网）----
+            // 夸克 / UC：updated_at 毫秒；自有与分享均走同一 Normalize
+            var quarkShare = PanJson.AsDict(PanJson.Deserialize(
+                "{\"fid\":\"q1\",\"file_name\":\"q.mp4\",\"size\":10,\"dir\":false,"
+                + "\"share_fid_token\":\"qtk\",\"updated_at\":1700000000000,\"created_at\":1600000000000}"));
+            var qe = QuarkClient.Normalize(quarkShare, true);
+            Check("time.quark_share", qe.ModifiedAtUtc == expect && qe.Token == "qtk");
+            var quarkOwn = PanJson.AsDict(PanJson.Deserialize(
+                "{\"fid\":\"q2\",\"file_name\":\"q2.mp4\",\"size\":11,\"dir\":false,\"updated_at\":1700000000}"));
+            var qo = QuarkClient.Normalize(quarkOwn, false);
+            Check("time.quark_own", qo.ModifiedAtUtc == expect);
+            Check("time.quark_missing",
+                !QuarkClient.Normalize(new Dictionary<string, object>(), true).ModifiedAtUtc.HasValue);
+
+            var ucShare = PanJson.AsDict(PanJson.Deserialize(
+                "{\"fid\":\"u1\",\"file_name\":\"u.mp4\",\"size\":12,\"dir\":false,"
+                + "\"share_fid_token\":\"utk\",\"updated_at\":1700000000000}"));
+            var ue = UcDriveClient.NormalizeEntry(ucShare, true);
+            Check("time.uc_share", ue.ModifiedAtUtc == expect && ue.Token == "utk");
+
+            // 阿里：updated_at ISO8601；分享 / 自有
+            var aliShare = PanJson.AsDict(PanJson.Deserialize(
+                "{\"file_id\":\"a1\",\"name\":\"a.mp4\",\"size\":13,\"type\":\"file\","
+                + "\"updated_at\":\"2023-11-14T22:13:20Z\"}"));
+            Check("time.ali_share", AliyunClient.NormalizeEntry(aliShare).ModifiedAtUtc == expect);
+            var aliOwn = PanJson.AsDict(PanJson.Deserialize(
+                "{\"file_id\":\"a2\",\"name\":\"dir\",\"type\":\"folder\","
+                + "\"updated_at\":\"2023-11-15T06:13:20+08:00\"}"));
+            Check("time.ali_own", AliyunClient.NormalizeOwnEntry(aliOwn).ModifiedAtUtc == expect);
+
+            // 迅雷：modified_time ISO8601
+            var xl = PanJson.AsDict(PanJson.Deserialize(
+                "{\"id\":\"x1\",\"name\":\"x.mp4\",\"size\":14,\"kind\":\"drive#file\","
+                + "\"modified_time\":\"2023-11-15T06:13:20+08:00\",\"created_time\":\"2020-01-01T00:00:00Z\"}"));
+            Check("time.xunlei", XunleiClient.NormalizeEntry(xl).ModifiedAtUtc == expect);
+
+            // 139：分享 udTime（yyyyMMddHHmmss 北京时间）；自有 updatedAt（ISO8601）
+            var c139 = PanJson.AsDict(PanJson.Deserialize(
+                "{\"caLst\":[{\"caID\":\"c1\",\"caName\":\"dir\",\"udTime\":\"20231115061320\",\"ctTime\":\"20200101000000\"}],"
+                + "\"coLst\":[{\"coID\":\"c2\",\"coName\":\"c.mp4\",\"coSize\":15,"
+                + "\"udTime\":\"20231115061320\",\"ctTime\":\"20200101000000\"},"
+                + "{\"coID\":\"c3\",\"coName\":\"no-time.mp4\",\"coSize\":16,\"ctTime\":\"20200101000000\"}]}"));
+            var c139List = GeZi.Providers.C139.C139Rules.MergeShareEntries(
+                PanJson.Get(c139, "caLst"), PanJson.Get(c139, "coLst"));
+            Check("time.c139_share", c139List.Count == 3
+                && c139List[0].ModifiedAtUtc == expect
+                && c139List[1].ModifiedAtUtc == expect
+                && !c139List[2].ModifiedAtUtc.HasValue);
+            var c139Own = PanJson.AsDict(PanJson.Deserialize(
+                "{\"fileId\":\"c4\",\"name\":\"c4.mp4\",\"size\":17,\"type\":\"file\","
+                + "\"updatedAt\":\"2023-11-15T06:13:20+08:00\",\"createdAt\":\"2020-01-01T00:00:00+08:00\"}"));
+            Check("time.c139_own", GeZi.Providers.C139.C139Rules.MapOwnEntry(c139Own).ModifiedAtUtc == expect);
+
+            // 115：分享 snap t（秒）为修改时间；自有 te/tu/upt 为修改时间，t 是创建时间不取
+            var p115Share = PanJson.AsDict(PanJson.Deserialize(
+                "{\"fid\":\"p1\",\"cid\":\"\",\"n\":\"p.mp4\",\"s\":18,\"fc\":1,\"pc\":\"pc1\",\"t\":\"1700000000\"}"));
+            Check("time.115_share", GeZi.Providers.Pan115.Pan115Client.MapShareEntry(p115Share).ModifiedAtUtc == expect);
+            var p115Own = PanJson.AsDict(PanJson.Deserialize(
+                "{\"fid\":\"p2\",\"n\":\"p2.mp4\",\"s\":19,\"pc\":\"pc2\",\"te\":1700000000,"
+                + "\"t\":1600000000}"));
+            Check("time.115_own", GeZi.Providers.Pan115.Pan115Client.MapOwnEntry(p115Own).ModifiedAtUtc == expect);
+            var p115OwnCreateOnly = PanJson.AsDict(PanJson.Deserialize(
+                "{\"fid\":\"p3\",\"n\":\"p3.mp4\",\"s\":20,\"pc\":\"pc3\",\"t\":1600000000}"));
+            Check("time.115_own_no_create_fallback",
+                !GeZi.Providers.Pan115.Pan115Client.MapOwnEntry(p115OwnCreateOnly).ModifiedAtUtc.HasValue);
+
+            // 天翼：lastOpTime（北京时间）；createDate 不回退
+            var ty = PanJson.AsDict(PanJson.Deserialize(
+                "{\"id\":\"t1\",\"name\":\"t.mp4\",\"size\":21,\"lastOpTime\":\"2023-11-15 06:13:20\","
+                + "\"createDate\":\"2020-01-01 00:00:00\"}"));
+            Check("time.tianyi", GeZi.Providers.Tianyi.TianyiClient.MapOne(ty, false).ModifiedAtUtc == expect);
+            var tyNoMod = PanJson.AsDict(PanJson.Deserialize(
+                "{\"id\":\"t2\",\"name\":\"t2.mp4\",\"size\":22,\"createDate\":\"2020-01-01 00:00:00\"}"));
+            Check("time.tianyi_no_create_fallback",
+                !GeZi.Providers.Tianyi.TianyiClient.MapOne(tyNoMod, false).ModifiedAtUtc.HasValue);
+
+            // PikPak：modified_time（ISO8601）；created_time 不回退
+            var pp = PanJson.AsDict(PanJson.Deserialize(
+                "{\"id\":\"k1\",\"name\":\"k.mp4\",\"size\":\"23\",\"kind\":\"drive#file\","
+                + "\"modified_time\":\"2023-11-14T22:13:20Z\",\"created_time\":\"2020-01-01T00:00:00Z\"}"));
+            var ppShare = GeZi.Providers.PikPak.PikPakClient.MapShareFiles(new object[] { pp }, "");
+            Check("time.pikpak_share", ppShare.Count == 1 && ppShare[0].ModifiedAtUtc == expect);
+            Check("time.pikpak_own", GeZi.Providers.PikPak.PikPakClient.MapOwnEntry(pp).ModifiedAtUtc == expect);
+            var ppCreateOnly = PanJson.AsDict(PanJson.Deserialize(
+                "{\"id\":\"k2\",\"name\":\"k2.mp4\",\"size\":\"24\",\"kind\":\"drive#file\","
+                + "\"created_time\":\"2020-01-01T00:00:00Z\"}"));
+            Check("time.pikpak_no_create_fallback",
+                !GeZi.Providers.PikPak.PikPakClient.MapShareFiles(new object[] { ppCreateOnly }, "")[0].ModifiedAtUtc.HasValue);
         }
 
         /// <summary>UC 契约测试：验证「取 CSRF → 换 stoken → 列目录 → 免转存取直链」整条链路的 **请求构造**与**响应解析**。</summary>

@@ -240,6 +240,7 @@ namespace GeZi
                     var kids = children.Select(c => new ShareFileItem
                     {
                         Fid = c.Fid, Name = c.Name, Size = c.Size, IsDir = c.IsDir, Token = c.Token,
+                        ModifiedAtUtc = c.ModifiedAtUtc,
                     }).ToList();
                     var sub = await CollectFilesAsync(
                         kids, Path.Combine(relPrefix, PathUtil.SanitizeFileName(it.Name)), depth + 1, ct,
@@ -252,6 +253,7 @@ namespace GeZi
                     {
                         Fid = it.Fid, Name = it.Name, Size = it.Size, IsDir = false,
                         Token = it.Token, RelDir = relPrefix,
+                        ModifiedAtUtc = it.ModifiedAtUtc,
                     });
                     if (onFileFound != null)
                         onFileFound();

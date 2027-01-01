@@ -676,7 +676,7 @@ namespace GeZi.Providers.Uc
                 code, PanJson.AsInt(PanJson.Get(d, "status")));
         }
 
-        private static PanFileEntry NormalizeEntry(object it, bool share)
+        internal static PanFileEntry NormalizeEntry(object it, bool share)
         {
             var d = PanJson.AsDict(it);
             if (d == null)
@@ -699,6 +699,7 @@ namespace GeZi.Providers.Uc
                 Md5 = PanJson.AsString(PanJson.Get(d, "md5")),
                 Sha1 = PanJson.AsString(PanJson.Get(d, "sha1")),
                 Sha256 = PanJson.AsString(PanJson.Get(d, "sha256")),
+                ModifiedAtUtc = PanTime.FromUnix(PanJson.Get(d, "updated_at")),
             };
         }
 
