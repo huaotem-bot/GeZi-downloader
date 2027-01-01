@@ -82,6 +82,38 @@ namespace GeZi
         /// <summary>用户是否动过「链接池换链加速」开关。</summary>
         public bool LinkPoolConfigured { get; set; }
 
+        // ---- 取链（直链获取）与入队参数：全部可在 GeZi.config.xml 里手改，缺省/0 回落上游默认值 ----
+
+        /// <summary>每轮取链重试前的等待（毫秒，逗号分隔）；数组长度 = 轮数，如 "0,800,1600,3000,5000"；"0" = 只跑一轮不重试。</summary>
+        public string LinkFetchDelaysMs { get; set; } = "0,800,1600,3000,5000";
+
+        /// <summary>单次批量取链请求包含的文件数（1–100）；0 = 默认 20。</summary>
+        public int LinkFetchBatchSize { get; set; } = 20;
+
+        /// <summary>同时进行的取链批次数（1–16）；0 = 默认 4。</summary>
+        public int LinkFetchBatchConcurrency { get; set; } = 4;
+
+        /// <summary>剩多少条以内才逐个单请求兜底（上限 500）；0 = 不做逐个兜底。</summary>
+        public int LinkFetchSingleRetryMax { get; set; } = 30;
+
+        /// <summary>逐个单请求之间的间隔（毫秒）；0 = 不等，负数回落默认 150。</summary>
+        public int LinkFetchSingleRetryDelayMs { get; set; } = 150;
+
+        /// <summary>连续多少轮「整轮被限流/鉴权拒绝（401/412/429）」后熔断中止取链（1–10）；0 = 不熔断。</summary>
+        public int LinkFetchThrottleBreakRounds { get; set; } = 2;
+
+        /// <summary>触发限流后的首次降温等待（毫秒，连续触发按 2 倍递增）；0 = 不额外等待，负数回落默认 3000。</summary>
+        public int LinkFetchThrottleCooldownMs { get; set; } = 3000;
+
+        /// <summary>本轮出现过限流后，逐个兜底最多再试几个（上限 500）；0 = 跳过逐个兜底，负数 = 沿用 LinkFetchSingleRetryMax。</summary>
+        public int LinkFetchThrottleSingleRetryMax { get; set; } = 0;
+
+        /// <summary>逐个兜底阶段连续多少次限流后中止（默认 2）；0 = 不中止。</summary>
+        public int LinkFetchThrottleSingleBreak { get; set; } = 2;
+
+        /// <summary>重复下载同一目录时，本地已存在且完整（同大小、无断点残留）的同名文件是否直接跳过；默认 false = 另存为 (1)/(2)…。</summary>
+        public bool SkipExistingComplete { get; set; } = false;
+
         /// <summary>【已废弃，仅保留字段兼容旧配置】「未完成」入口静音标志（2026-11-03 引入，2026-11-04 废弃）。</summary>
         [System.Obsolete("2026-11-04 废弃：静音会让「未完成」入口永久消失，改用「有条数就显示」。", false)]
         public bool PendingReminderMuted { get; set; }

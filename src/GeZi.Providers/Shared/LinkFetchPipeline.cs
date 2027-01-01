@@ -67,6 +67,12 @@ namespace GeZi.Providers.Shared
 
         /// <summary>命中直链缓存、没有发请求的条数。</summary>
         public int Cached { get; set; }
+
+        /// <summary>本次取链是否遇到过限流/鉴权拒绝（401/412/429 等）。</summary>
+        public bool Throttled { get; set; }
+
+        /// <summary>是否因连续限流而提前熔断（剩余文件未再请求）。</summary>
+        public bool BreakByThrottle { get; set; }
     }
 
     /// <summary>管线参数。默认值与搬进管线前的硬编码值逐个一致。</summary>
@@ -88,6 +94,18 @@ namespace GeZi.Providers.Shared
 
         /// <summary>逐个单请求之间的间隔。</summary>
         public int SingleRetryDelayMs { get; set; } = 150;
+
+        /// <summary>连续多少轮「整轮被限流/鉴权拒绝」后熔断，不再重试；0 或负数 = 不熔断。</summary>
+        public int ThrottleBreakRounds { get; set; } = 2;
+
+        /// <summary>触发限流后的首次降温等待（毫秒），连续触发按 2 倍递增（上限 4 倍）。</summary>
+        public int ThrottleCooldownMs { get; set; } = 3000;
+
+        /// <summary>本轮出现过限流后，逐个单请求兜底最多再试几个：0 = 直接跳过逐个兜底，负数 = 沿用 SingleRetryMax。</summary>
+        public int ThrottleSingleRetryMax { get; set; } = 0;
+
+        /// <summary>逐个兜底阶段连续多少次限流后中止（0 = 不中止）。</summary>
+        public int ThrottleSingleBreak { get; set; } = 2;
     }
 
     /// <summary>「一批文件取直链」的通用编排：**缓存 → 多轮批量重试 → 逐个单请求兜底 → 逐条归因**。</summary>
@@ -136,15 +154,20 @@ namespace GeZi.Providers.Shared
             pending = miss;
 
             int[] delays = opt.DelaysMs ?? new int[0];
+            int throttleStreak = 0;      // 连续「整轮都撞限流/鉴权拒绝」的轮数
+            int nextCooldownMs = 0;      // 下一轮开始前的额外降温等待
+            bool throttleBreak = false;  // 熔断：后续轮次与逐个兜底都不再发请求
             for (int round = 0; round < delays.Length && pending.Count > 0; round++)
             {
                 ct.ThrowIfCancellationRequested();
                 if (round > 0)
                 {
                     logDetail?.Invoke(string.Format("{0} 个文件未返回直链，重试第 {1} 轮…", pending.Count, round));
-                    await Task.Delay(delays[round], ct);
+                    await Task.Delay(Math.Max(delays[round], nextCooldownMs), ct);
+                    nextCooldownMs = 0;
                 }
                 var next = new List<LinkTarget>();
+                int roundThrottle = 0, roundOtherErr = 0, roundOk = 0;
 
                 // 注意：真正限制请求频率的是 QuarkSession 的令牌桶，这里的并发不会提高对服务端的请求频率。
                 var batches = new List<List<LinkTarget>>();
@@ -180,6 +203,8 @@ namespace GeZi.Providers.Shared
                             {
                                 if (err != null)
                                 {
+                                    if (IsThrottleError(err)) roundThrottle++;
+                                    else roundOtherErr++;
                                     foreach (var t in batch)
                                         outcome.Failures[t.Fid] = new LinkFetchFailure
                                         {
@@ -187,6 +212,7 @@ namespace GeZi.Providers.Shared
                                             Detail = err,
                                         };
                                 }
+                                else roundOk++;
                                 foreach (var t in batch)
                                 {
                                     DownloadLink link;
@@ -214,15 +240,64 @@ namespace GeZi.Providers.Shared
                     await Task.WhenAll(tasks);
                 }
                 pending = next;
+
+                // ---- 401/412/429 熔断 + 降温 ----
+                // 整轮批次全部被限流/鉴权拒绝时，继续多轮重试 + 逐个兜底只会把风控撞得更紧。
+                if (roundThrottle > 0 && roundOk == 0 && roundOtherErr == 0)
+                {
+                    outcome.Throttled = true;
+                    throttleStreak++;
+                    int breakAt = opt.ThrottleBreakRounds;
+                    if (breakAt > 0 && throttleStreak >= breakAt)
+                    {
+                        throttleBreak = true;
+                        outcome.BreakByThrottle = true;
+                        log?.Invoke(string.Format(
+                            "接口连续 {0} 轮返回限流/鉴权拒绝（401/412/429），已中止本次取链：剩余 {1} 个文件未再请求，请冷却 10 分钟以上再试。",
+                            throttleStreak, pending.Count));
+                        break;
+                    }
+                    int baseMs = opt.ThrottleCooldownMs > 0 ? opt.ThrottleCooldownMs : 0;
+                    if (baseMs > 0)
+                    {
+                        int mult = 1 << Math.Min(throttleStreak - 1, 2);   // 1x → 2x → 4x
+                        nextCooldownMs = baseMs * mult;
+                        logDetail?.Invoke(string.Format(
+                            "本轮 {0} 个批次被限流/鉴权拒绝（401/412），降温 {1}ms 后再试下一轮…",
+                            roundThrottle, nextCooldownMs));
+                    }
+                }
+                else if (roundOk > 0 && throttleStreak > 0)
+                {
+                    logDetail?.Invoke(string.Format("接口恢复正常，解除限流计数（此前连续 {0} 轮被拒）。", throttleStreak));
+                    throttleStreak = 0;
+                }
             }
 
             // 逐个单请求兜底：批量接口更容易被限流，剩少量文件时单独问成功率明显更高。
-            if (pending.Count > 0 && pending.Count <= opt.SingleRetryMax)
+            // 刚撞过限流时默认跳过（ThrottleSingleRetryMax=0），避免又发几十个单请求继续撞风控。
+            int singleMax = opt.SingleRetryMax;
+            if (!throttleBreak && pending.Count > 0 && throttleStreak > 0 && singleMax > 0)
+            {
+                int thrMax = opt.ThrottleSingleRetryMax;
+                if (thrMax >= 0 && (thrMax == 0 || pending.Count > thrMax))
+                {
+                    logDetail?.Invoke(string.Format("刚出现限流（401/412），跳过逐个兜底重试（剩 {0} 个文件）。", pending.Count));
+                    singleMax = 0;
+                }
+                else if (thrMax > 0)
+                {
+                    singleMax = Math.Min(singleMax, thrMax);
+                }
+            }
+            if (!throttleBreak && pending.Count > 0 && singleMax > 0 && pending.Count <= singleMax)
             {
                 logDetail?.Invoke(string.Format("对剩余 {0} 个文件逐个单独重试…", pending.Count));
                 var still = new List<LinkTarget>();
-                foreach (var t in pending)
+                int singleThrottleStreak = 0;
+                for (int i = 0; i < pending.Count; i++)
                 {
+                    var t = pending[i];
                     ct.ThrowIfCancellationRequested();
                     if (opt.SingleRetryDelayMs > 0)
                         await Task.Delay(opt.SingleRetryDelayMs, ct);
@@ -233,6 +308,7 @@ namespace GeZi.Providers.Shared
                         if (hit != null)
                         {
                             urls[t.Fid] = hit;
+                            singleThrottleStreak = 0;
                         }
                         else
                         {
@@ -251,6 +327,23 @@ namespace GeZi.Providers.Shared
                             Detail = ex.Message,
                         };
                         still.Add(t);
+                        if (IsThrottleError(ex.Message))
+                        {
+                            outcome.Throttled = true;
+                            singleThrottleStreak++;
+                            int limit = opt.ThrottleSingleBreak;
+                            if (limit > 0 && singleThrottleStreak >= limit)
+                            {
+                                throttleBreak = true;
+                                outcome.BreakByThrottle = true;
+                                log?.Invoke(string.Format(
+                                    "逐个取链连续 {0} 次被限流/鉴权拒绝，已中止：剩余 {1} 个文件未再尝试，请冷却后重试。",
+                                    singleThrottleStreak, pending.Count - i - 1));
+                                for (int j = i + 1; j < pending.Count; j++) still.Add(pending[j]);
+                                break;
+                            }
+                        }
+                        else singleThrottleStreak = 0;
                     }
                 }
                 pending = still;
@@ -271,11 +364,32 @@ namespace GeZi.Providers.Shared
                     + "分享直链还可能是分享者已关闭直链，或超出游客可获取的大小限制。");
             }
 
+            // 限流提示：401/412 常被上层文案统一说成「登录态已失效」，这里给出更准确的排查方向。
+            if (outcome.Throttled)
+            {
+                log?.Invoke("提示: 本次取链收到过 401/412/429 限流或鉴权拒绝。若确认登录仍有效，多半是短时风控："
+                    + "请暂停 10 分钟以上，并把每批文件数 / 取链并发调小后再试。");
+            }
+
             // ---- 写回缓存：本次取到的链 + 哈希在 TTL 内可被后续操作复用 ----
             foreach (var kv in urls)
                 cachePut(kv.Value);
 
             return outcome;
+        }
+
+        /// <summary>错误文案是否属于「接口限流/鉴权拒绝」（401/412/429 及其中文提示）。</summary>
+        private static bool IsThrottleError(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return false;
+            return message.IndexOf("401", StringComparison.Ordinal) >= 0
+                || message.IndexOf("412", StringComparison.Ordinal) >= 0
+                || message.IndexOf("429", StringComparison.Ordinal) >= 0
+                || message.IndexOf("登录态已失效", StringComparison.Ordinal) >= 0
+                || message.IndexOf("请求被拦截", StringComparison.Ordinal) >= 0
+                || message.IndexOf("过于频繁", StringComparison.Ordinal) >= 0
+                || message.IndexOf("限流", StringComparison.Ordinal) >= 0
+                || message.IndexOf("风控", StringComparison.Ordinal) >= 0;
         }
     }
 }

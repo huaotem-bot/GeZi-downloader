@@ -570,11 +570,11 @@ namespace GeZi
             List<LinkTarget> targets, bool fromShare, CancellationToken ct = default(CancellationToken),
             bool transit = false)
         {
+            // 取链参数（轮数 / 批量 / 并发 / 限流熔断）从配置读取，缺省回落上游默认值。
+            var options = BuildLinkFetchOptions();
             // 这些网盘只跑一轮；失败交给任务层换链，而换链会复用已转存的 fid。
-            var options = fromShare && !transit
-                && LinkRoutePolicy.IsProviderKind(_share.Kind)
-                ? new GeZi.Providers.Shared.LinkFetchOptions { DelaysMs = new[] { 0 } }
-                : null;
+            if (fromShare && !transit && LinkRoutePolicy.IsProviderKind(_share.Kind))
+                options.DelaysMs = new[] { 0 };
 
             var outcome = await LinkFetchPipeline.FetchAsync(
                 targets,
@@ -583,7 +583,62 @@ namespace GeZi
                 link => LinkCacheForAccount.PutLink(link),
                 batch => FetchBatchAsync(batch, fromShare, transit),
                 LogDetail, Log, ct, options);
+            // 入队取链过程中被限流熔断：记下来让 QueueInChunksAsync 停止后续分块，不再继续撞接口。
+            if (outcome.BreakByThrottle && _inQueueFetch)
+                _queueAbortByThrottle = true;
             return outcome.Links;
+        }
+
+        /// <summary>当前是否处于入队取链（QueueInChunksAsync）中；用于判断熔断信号是否要暂停整个队列。</summary>
+        private bool _inQueueFetch;
+        /// <summary>本轮入队是否已因限流熔断，需要停止后续分块。</summary>
+        private bool _queueAbortByThrottle;
+
+        /// <summary>限流熔断时记录已处理/已入队/剩余；调用方随即停止后续分块。</summary>
+        private void LogThrottleAbort(int total, int processed, int queued)
+        {
+            Log(string.Format("接口限流/鉴权拒绝中，已暂停后续取链：共 {0} 个文件，已处理 {1} 个、已入队 {2} 个，剩余 {3} 个未再请求；"
+                + "已入队的继续下载，未取链的请冷却 10 分钟以上后重试。",
+                total, processed, queued, Math.Max(0, total - processed)));
+        }
+
+        /// <summary>按 GeZi.config.xml 里的取链参数组装管线选项；未配置或越界项回落上游默认值。</summary>
+        private LinkFetchOptions BuildLinkFetchOptions()
+        {
+            var opt = new LinkFetchOptions();
+            var s = _settings;
+            if (s == null) return opt;
+
+            var delays = ParseDelaysMs(s.LinkFetchDelaysMs);
+            if (delays != null) opt.DelaysMs = delays;
+
+            opt.BatchSize = s.LinkFetchBatchSize > 0 && s.LinkFetchBatchSize <= 100 ? s.LinkFetchBatchSize : 20;
+            opt.BatchConcurrency = s.LinkFetchBatchConcurrency > 0 && s.LinkFetchBatchConcurrency <= 16 ? s.LinkFetchBatchConcurrency : 4;
+            // ≤0 表示不做逐个单请求兜底。
+            opt.SingleRetryMax = s.LinkFetchSingleRetryMax > 500 ? 500 : s.LinkFetchSingleRetryMax;
+            opt.SingleRetryDelayMs = s.LinkFetchSingleRetryDelayMs >= 0 && s.LinkFetchSingleRetryDelayMs <= 10000 ? s.LinkFetchSingleRetryDelayMs : 150;
+            opt.ThrottleBreakRounds = s.LinkFetchThrottleBreakRounds < 0 ? 0 : (s.LinkFetchThrottleBreakRounds > 10 ? 10 : s.LinkFetchThrottleBreakRounds);
+            opt.ThrottleCooldownMs = s.LinkFetchThrottleCooldownMs >= 0 && s.LinkFetchThrottleCooldownMs <= 600000 ? s.LinkFetchThrottleCooldownMs : 3000;
+            opt.ThrottleSingleRetryMax = s.LinkFetchThrottleSingleRetryMax < 0 ? -1 : (s.LinkFetchThrottleSingleRetryMax > 500 ? 500 : s.LinkFetchThrottleSingleRetryMax);
+            opt.ThrottleSingleBreak = s.LinkFetchThrottleSingleBreak < 0 ? 2 : (s.LinkFetchThrottleSingleBreak > 50 ? 50 : s.LinkFetchThrottleSingleBreak);
+            return opt;
+        }
+
+        /// <summary>解析逗号分隔的毫秒延时串（数组长度 = 取链轮数）；空串或含非法值返回 null（改用默认）。</summary>
+        private static int[] ParseDelaysMs(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var parts = raw.Split(new[] { ',', ';', ' ', '，' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return null;
+            var list = new List<int>(parts.Length);
+            foreach (var part in parts)
+            {
+                int v;
+                if (!int.TryParse(part.Trim(), out v) || v < 0) return null;
+                if (v > 600000) v = 600000;
+                list.Add(v);
+            }
+            return list.ToArray();
         }
 
         /// <summary>取一批的原始实现（路由 → 网关）。</summary>
@@ -1072,6 +1127,29 @@ namespace GeZi
         /// <summary>入队前决定落盘路径：断点文件还在 → 复用原路径续传（不生成 (1) 副本）；否则走唯一命名。
         /// 2026-12-26 第二十轮（用户：「容量下载保护这个功能太激烈了完全没有用，万一用户想下两遍呢」）：
         /// 不再跳过本地已存在的文件，允许重复下载（另存为 (1)/(2)…）。</summary>
+        /// <summary>本地是否已存在「完整且无断点」的同名文件（应跳过重下，issue #59）。</summary>
+        private bool IsCompleteLocalFile(string path, long expectedSize)
+        {
+            try
+            {
+                if (expectedSize <= 0 || string.IsNullOrEmpty(path)) return false;
+                if (!File.Exists(path)) return false;
+                // 有断点/分片/元数据残留就不算完成（预分配文件长度也是总长，不能只看长度）。
+                string partsRoot = _settings != null && !string.IsNullOrWhiteSpace(_settings.PartsRoot)
+                    ? _settings.PartsRoot : null;
+                foreach (string p in PartsPaths.EnumeratePartialPaths(path, partsRoot))
+                {
+                    if (File.Exists(p) || Directory.Exists(p)) return false;
+                }
+                var fi = new FileInfo(path);
+                return fi.Exists && fi.Length == expectedSize;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private string ResolveEnqueueDest(string destDir, string fileName, long size, ISet<string> takenDests)
         {
             string basePath = Path.Combine(destDir, PathUtil.SanitizeFileName(fileName));
@@ -1079,6 +1157,12 @@ namespace GeZi
             {
                 LogDetail("发现断点文件，复用原路径续传：" + fileName);
                 return basePath;
+            }
+            // SkipExistingComplete 开关：本地已存在完整且无断点残留的同名文件时直接跳过，不再另存 (1)。
+            if (_settings != null && _settings.SkipExistingComplete && IsCompleteLocalFile(basePath, size))
+            {
+                LogDetail("本地已存在完整文件，按配置跳过：" + fileName);
+                return null;
             }
             if (File.Exists(basePath) && !File.Exists(basePath + ".geziresume"))
             {
@@ -1386,6 +1470,7 @@ namespace GeZi
             var chain = new ChainRun(files.Count, files.Count);
             var takenDests = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int queued = 0;
+            int processedFiles = 0;   // 已真正发起过取链的文件数（用于限流熔断时汇报剩余）
             // 🚨取链走完否；仅取消/异常才finally补收。
             bool loopCompleted = false;
 
@@ -1431,17 +1516,25 @@ namespace GeZi
                     }
 
                     List<DownloadItem> items;
+                    // 标记：本块的取链是否收到「限流熔断」信号，收到后处理完本块成功项就停止后续块。
+                    _queueAbortByThrottle = false;
+                    _inQueueFetch = true;
                     try
                     {
-                        items = await GetDownloadItemsAsync(chunk, ct, forceNoSave);
+                        try
+                        {
+                            items = await GetDownloadItemsAsync(chunk, ct, forceNoSave);
+                        }
+                        catch (CapacityDowngradeException) when (!forceNoSave)
+                        {
+                            // 容量不足⇒余下免转存。
+                            Log("网盘空间不足，后续文件改为免转存直接下载。");
+                            forceNoSave = true;
+                            items = await GetDownloadItemsAsync(chunk, ct, true);
+                        }
                     }
-                    catch (CapacityDowngradeException) when (!forceNoSave)
-                    {
-                        // 容量不足⇒余下免转存。
-                        Log("网盘空间不足，后续文件改为免转存直接下载。");
-                        forceNoSave = true;
-                        items = await GetDownloadItemsAsync(chunk, ct, true);
-                    }
+                    finally { _inQueueFetch = false; }
+                    processedFiles += chunk.Count;
 
                     var jobs = await BuildJobs(items, srcKind, ct, takenDests, pendingRows).ConfigureAwait(true);
                     if (jobs.Count == 0)
@@ -1449,6 +1542,11 @@ namespace GeZi
                         MarkPendingRowsSkipped(pendingRows, chunk);
                         SyncTaskSideEffects();
                         chain.SkipChunk();
+                        if (_queueAbortByThrottle)
+                        {
+                            LogThrottleAbort(files.Count, processedFiles, queued);
+                            break;
+                        }
                         continue;
                     }
 
@@ -1484,6 +1582,13 @@ namespace GeZi
                     ShowIsland(jobs.Count, SumJobBytes(jobs));
                     chain.ChunkStarted();
                     _ = RunJobsCoreAsync(jobs, chain);
+
+                    // 限流熔断：本块的成功项已入队并开始下载，剩余分块不再请求接口。
+                    if (_queueAbortByThrottle)
+                    {
+                        LogThrottleAbort(files.Count, processedFiles, queued);
+                        break;
+                    }
                 }
                 loopCompleted = true;
                 if (chain.Seal() && chain.AllJobs.Count > 0)

@@ -128,17 +128,23 @@ namespace GeZi.Providers.Quark
             {
                 try
                 {
-                    return await RequestCoreAsync(method, url, query, body, timeoutSeconds, cancel)
+                    var ok = await RequestCoreAsync(method, url, query, body, timeoutSeconds, cancel)
                         .ConfigureAwait(false);
+                    if (_authStrike != 0) Interlocked.Exchange(ref _authStrike, 0);
+                    return ok;
                 }
                 catch (QuarkApiException ex) when (
                     (ex.HttpStatus == 401 || ex.HttpStatus == 412) && authRetry < maxAuthRetry)
                 {
                     authRetry++;
-                    // 鉴权退避：2–4 秒，避免紧接重试撞上风控窗口
-                    await Task.Delay(2000 + Rng.Next(0, 2000)).ConfigureAwait(false);
+                    // 鉴权退避：自 3s 起指数递增（3s → 6s → 12s → 24s → 48s，上限 60s），避免紧接重试撞上风控窗口
+                    int strike = Interlocked.Increment(ref _authStrike);
+                    int delayMs = Math.Min(60000, 3000 * (1 << Math.Min(strike - 1, 5))) + Rng.Next(0, 1000);
+                    try { Diag?.Invoke("[网络] " + (ex.HttpStatus == 401 ? "401" : "412")
+                        + " 鉴权被拒（连续第 " + strike + " 次），退避 " + delayMs + "ms 后再试"); } catch { }
+                    await Task.Delay(delayMs, cancel).ConfigureAwait(false);
 
-                    // 401/412 最常见的真实原因是 __puus 到期（约 3 小时）。
+                    // 401/412 常见的真实原因是 __puus 到期（约 3 小时）；被限流时刷新通常也救不回来。
                     await RefreshPuusAsync().ConfigureAwait(false);
 
                     bool stillValid = await QuickValidateAsync().ConfigureAwait(false);
@@ -154,6 +160,18 @@ namespace GeZi.Providers.Quark
                     continue;
                 }
             }
+        }
+
+        /// <summary>是否属于「登录态 / 风控」类错误：换入口重试也是同样结果，应立即停手不再撞。</summary>
+        private static bool IsAuthFailure(QuarkApiException ex)
+        {
+            if (ex == null) return false;
+            if (ex.HttpStatus == 401 || ex.HttpStatus == 412) return true;
+            string m = ex.Message ?? "";
+            return m.IndexOf("登录态已失效", StringComparison.Ordinal) >= 0
+                || m.IndexOf("请求被拦截", StringComparison.Ordinal) >= 0
+                || m.IndexOf("(401)", StringComparison.Ordinal) >= 0
+                || m.IndexOf("(412)", StringComparison.Ordinal) >= 0;
         }
 
         /// <summary>这条请求是否必须走自建 OpenSSL 通道。</summary>

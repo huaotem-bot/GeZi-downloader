@@ -36,6 +36,9 @@ namespace GeZi.Providers.Quark
         /// <summary>最近一次续期是否成功。等闸门的调用方直接复用它，不再单独发请求。</summary>
         private volatile bool _lastPuusRefreshOk;
 
+        /// <summary>连续鉴权失败（401/412）计数：用于让 401 退避时间逐次拉长，避免把风控撞得更紧。</summary>
+        private int _authStrike;
+
         /// <summary>取我的网盘直链。 策略：把所有官方入口都问一遍（而不是"第一个能用就用"）， 再把候选用 打分，挑质量最好的一组返回。</summary>
         /// <summary>取我的网盘直链。</summary>
         /// <param name="fids">文件 fid。</param>
@@ -91,6 +94,8 @@ namespace GeZi.Providers.Quark
                 catch (QuarkApiException ex)
                 {
                     lastErr = ex.Message;
+                    // 登录态/风控类错误：换入口（entry/ft/android）也是同样结果，停手不再连撞。
+                    if (IsAuthFailure(ex)) break;
                 }
             }
 
@@ -134,7 +139,7 @@ namespace GeZi.Providers.Quark
                         all.Add(l);
                     }
                 }
-                catch (QuarkApiException ex) { lastErr = ex.Message; }
+                catch (QuarkApiException ex) { lastErr = ex.Message; if (IsAuthFailure(ex)) break; }
             }
             if (all.Count > 0) return all;
             if (lastRes != null) return ParseDownloadData(Get(AsDict(lastRes), "data"));
@@ -185,6 +190,8 @@ namespace GeZi.Providers.Quark
                 catch (QuarkApiException ex)
                 {
                     lastErr = ex.Message;
+                    // 登录态/风控类错误：换入口（entry/ft/android）也是同样结果，停手不再连撞。
+                    if (IsAuthFailure(ex)) break;
                 }
             }
 

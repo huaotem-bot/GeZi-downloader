@@ -7423,6 +7423,58 @@ namespace GeZi.SelfTest
                 mix.Links.ContainsKey("ok") && mix.Missing.Count == 1
                 && mix.Failures["bad"].Describe() == "单个请求仍未返回 download_url",
                 "一条成功一条失败时两条都要有结论，不能整批作废");
+
+            // ⑧ 连续 401 熔断：两轮整轮被拒就停，不再跑后续轮次 + 跳过逐个兜底
+            int throttleCalls = 0;
+            var tgt8 = new List<LinkTarget>();
+            for (int i = 0; i < 8; i++) tgt8.Add(new LinkTarget { Fid = "t" + i, Name = "T" + i });
+            var thOpt = new LinkFetchOptions
+            {
+                DelaysMs = new int[] { 0, 0, 0, 0, 0 },
+                ThrottleBreakRounds = 2,
+                ThrottleCooldownMs = 0,
+                ThrottleSingleRetryMax = 0,
+                SingleRetryDelayMs = 0,
+            };
+            var thOut = LinkFetchPipeline.FetchAsync(
+                tgt8, fid => null, l => { },
+                batch => { throttleCalls++; throw new Exception("登录态已失效(401)，请重新登录"); },
+                m => { }, m => { }, CancellationToken.None, thOpt).GetAwaiter().GetResult();
+            Check("linkfetch.throttle_breaks_after_two_rounds",
+                throttleCalls == 2 && thOut.BreakByThrottle && thOut.Throttled && thOut.Missing.Count == 8,
+                "整轮 401：第 2 轮后熔断，不发第 3~5 轮、不进逐个兜底");
+
+            // ⑨ 单轮 401：跳过逐个单请求兜底（默认 ThrottleSingleRetryMax=0）
+            int singleCalls = 0;
+            var thOne = LinkFetchPipeline.FetchAsync(
+                new List<LinkTarget> { new LinkTarget { Fid = "q", Name = "Q" } },
+                fid => null, l => { },
+                batch => { singleCalls++; throw new Exception("请求被拦截(412)，请稍后重试"); },
+                m => { }, m => { }, CancellationToken.None,
+                new LinkFetchOptions { DelaysMs = new int[] { 0 }, ThrottleCooldownMs = 0, SingleRetryDelayMs = 0 })
+                .GetAwaiter().GetResult();
+            Check("linkfetch.throttle_skips_single_retry",
+                singleCalls == 1 && thOne.Throttled && !thOne.BreakByThrottle && thOne.Missing.Count == 1,
+                "刚被 401/412 拒过，默认不再逐个发单请求");
+
+            // ⑩ 下一轮恢复：限流计数清零，成功拿链
+            int recCalls = 0;
+            var rec = LinkFetchPipeline.FetchAsync(
+                new List<LinkTarget> { new LinkTarget { Fid = "r2", Name = "R2" } },
+                fid => null, l => { },
+                batch =>
+                {
+                    recCalls++;
+                    if (recCalls == 1) throw new Exception("登录态已失效(401)");
+                    return Task.FromResult(new List<DownloadLink>
+                    { new DownloadLink { Fid = "r2", DownloadUrl = "u" } });
+                },
+                m => { }, m => { }, CancellationToken.None,
+                new LinkFetchOptions { DelaysMs = new int[] { 0, 0, 0 }, ThrottleCooldownMs = 0, SingleRetryDelayMs = 0 })
+                .GetAwaiter().GetResult();
+            Check("linkfetch.throttle_recovers_next_round",
+                recCalls == 2 && rec.Links.ContainsKey("r2") && rec.Throttled && !rec.BreakByThrottle,
+                "限流只影响被拒的那一轮，下一轮成功即恢复");
         }
 
 
